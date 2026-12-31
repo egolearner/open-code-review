@@ -18,6 +18,9 @@ type LlmComment struct {
 	// Severity indicates the importance of the finding. One of:
 	// critical, high, medium, low.
 	Severity string `json:"severity,omitempty"`
+	// Reviewer tags which independent review pass produced this comment (internal only).
+	Reviewer string `json:"-"`
+	Stage    string `json:"-"`
 }
 
 // CodeReviewResult holds raw LLM-generated review suggestion for a code segment.

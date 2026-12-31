@@ -14,9 +14,66 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/spf13/cobra"
 )
+
+func TestReviewOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name, effort, rounds, sweep, limit, passes string
+		wantRounds, wantLimit, wantPasses          int
+		wantSweep                                  bool
+	}{
+		{"implicit effort", "", "", "", "", "", 2, 4, 1, false},
+		{"explicit low", "low", "", "", "", "", 1, 4, 1, false},
+		{"explicit high", "high", "", "", "", "", 3, 4, 1, false},
+		{"primary only", "", "1", "false", "", "", 1, 4, 1, false},
+		{"zero lookups", "", "1", "true", "0", "", 1, 0, 1, true},
+		{"override effort", "high", "2", "0", "7", "2", 2, 7, 2, false},
+		{"enable", "", "1", "1", "3", "1", 1, 3, 1, true},
+		{"invalid values", "medium", "0", "no", "-1", "0", 2, 4, 1, false},
+		{"malformed", "", "x", "", "x", "-2", 2, 4, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OCR_MAX_REVIEW_ROUNDS", tc.rounds)
+			t.Setenv("OCR_INCONTEXT_SWEEP", tc.sweep)
+			t.Setenv("OCR_SWEEP_MAX_TOOL_CALLS", tc.limit)
+			t.Setenv("OCR_PARALLEL_REVIEW_PASSES", tc.passes)
+			tpl, err := template.LoadDefault()
+			if err != nil {
+				t.Fatal(err)
+			}
+			effort, err := resolveEffort(nil, tc.effort)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tpl.ApplyEffort(effort)
+			applyReviewOverrides(tpl)
+			if tpl.MaxReviewRounds != tc.wantRounds || tpl.InContextSweep != tc.wantSweep ||
+				tpl.SweepMaxToolCalls != tc.wantLimit || tpl.ParallelReviewPasses != tc.wantPasses {
+				t.Fatalf("rounds=%d sweep=%t lookups=%d passes=%d", tpl.MaxReviewRounds, tpl.InContextSweep, tpl.SweepMaxToolCalls, tpl.ParallelReviewPasses)
+			}
+		})
+	}
+}
+
+func TestReviewOverridesRespectConfiguredEffort(t *testing.T) {
+	t.Setenv("OCR_MAX_REVIEW_ROUNDS", "")
+	t.Setenv("OCR_INCONTEXT_SWEEP", "false")
+	t.Setenv("OCR_SWEEP_MAX_TOOL_CALLS", "")
+	t.Setenv("OCR_PARALLEL_REVIEW_PASSES", "")
+	effort, err := resolveEffort(&Config{Effort: "high"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl := template.Template{ParallelReviewPasses: 1, InContextSweep: true}
+	tpl.ApplyEffort(effort)
+	applyReviewOverrides(&tpl)
+	if tpl.MaxReviewRounds != 3 || tpl.InContextSweep {
+		t.Fatalf("rounds=%d sweep=%t", tpl.MaxReviewRounds, tpl.InContextSweep)
+	}
+}
 
 func TestReviewPlanningOptIn(test *testing.T) {
 	for _, scenario := range []struct {

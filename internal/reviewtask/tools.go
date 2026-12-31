@@ -8,13 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
+
 	"github.com/alibaba/open-code-review/internal/diff"
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/telemetry"
 	"github.com/alibaba/open-code-review/internal/tool"
-	"time"
 )
 
 // executeToolCall dispatches a single tool call from the LLM response and
@@ -76,7 +77,7 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 		telemetry.PrintToolCallStarted(t.Name(), args)
 		_, toolSpan := telemetry.StartToolSpan(ctx, t.Name())
 
-		comments, repair, errMsg := tool.ParseCommentsWithPath(args, taskKey)
+		comments, repair, errMsg := tool.ParseCommentsWithPath(args, StripPassSuffix(taskKey))
 		if repair != nil {
 			// The model sees a plain success, so this warning is the only record
 			// that its `comments` violated the array schema — without it the
@@ -99,12 +100,21 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 			return r.toolFailureResult(taskKey, toolName, errMsg)
 		}
 
-		// Batched comments share the turn's thinking.
-		if thinking != "" {
-			for i := range comments {
-				if comments[i].Thinking == "" {
-					comments[i].Thinking = thinking
-				}
+		// Batched comments share the turn's thinking and reviewer pass provenance.
+		reviewerLabel := ReviewerLabelFromContext(ctx)
+		stage := ReviewStageFromContext(ctx)
+		if r.isInSweepStage(taskKey) {
+			stage = "sweep"
+		} else if stage == "" {
+			stage = "primary"
+		}
+		for i := range comments {
+			comments[i].Stage = stage
+			if thinking != "" && comments[i].Thinking == "" {
+				comments[i].Thinking = thinking
+			}
+			if reviewerLabel != "" && comments[i].Reviewer == "" {
+				comments[i].Reviewer = reviewerLabel
 			}
 		}
 

@@ -5,13 +5,77 @@ package reviewtask
 
 import (
 	"context"
+	"fmt"
+	"strings"
+	"sync"
+
 	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/llmloop"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/stdout"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
+
+type reviewerLabelContextKey struct{}
+type groupFilesContextKey struct{}
+type reviewStageContextKey struct{}
+
+func WithGroupFiles(ctx context.Context, paths []string) context.Context {
+	return context.WithValue(ctx, groupFilesContextKey{}, paths)
+}
+
+func GroupFilesFromContext(ctx context.Context) []string {
+	paths, _ := ctx.Value(groupFilesContextKey{}).([]string)
+	return paths
+}
+
+func WithReviewStage(ctx context.Context, stage string) context.Context {
+	return context.WithValue(ctx, reviewStageContextKey{}, stage)
+}
+
+func ReviewStageFromContext(ctx context.Context) string {
+	stage, _ := ctx.Value(reviewStageContextKey{}).(string)
+	return stage
+}
+
+// WithReviewerLabel attaches an internal pass label (e.g. "Reviewer_A") to ctx
+// so comments emitted during concurrent dual-pass reviews record their provenance.
+func WithReviewerLabel(ctx context.Context, label string) context.Context {
+	if label == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, reviewerLabelContextKey{}, label)
+}
+
+// ReviewerLabelFromContext returns the reviewer pass label attached to ctx, or "".
+func ReviewerLabelFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	label, _ := ctx.Value(reviewerLabelContextKey{}).(string)
+	return label
+}
+
+// PoolKeyForPass scopes CommentWorkerPool / failure-streak / session keys by pass
+// label so concurrent independent passes on the same file group never collide.
+func PoolKeyForPass(taskKey, label string) string {
+	if label == "" {
+		return taskKey
+	}
+	return taskKey + "#" + label
+}
+
+// StripPassSuffix removes a "#Reviewer_..." suffix added by PoolKeyForPass so
+// taskKey remains a clean fallback file path for code_comment.
+func StripPassSuffix(taskKey string) string {
+	const marker = "#Reviewer_"
+	if idx := strings.LastIndex(taskKey, marker); idx > 0 {
+		return taskKey[:idx]
+	}
+	return taskKey
+}
 
 type Deps struct {
 	LLMClient         llm.LLMClient
@@ -65,10 +129,81 @@ type Runner struct {
 	*llmloop.Runner
 	deps              Deps
 	toolFailureStreak toolFailureStreakState
+	sweepMu           sync.Mutex
+	sweeps            map[string]sweepState
+}
+
+type sweepState struct {
+	sweepTriggered bool
+	sweepToolCalls int
+}
+
+func (r *Runner) isInSweepStage(key string) bool {
+	r.sweepMu.Lock()
+	defer r.sweepMu.Unlock()
+	return r.sweeps[key].sweepTriggered
+}
+
+func (r *Runner) sweepBudgetExceeded(key string) bool {
+	r.sweepMu.Lock()
+	defer r.sweepMu.Unlock()
+	state := r.sweeps[key]
+	if !state.sweepTriggered {
+		return false
+	}
+	state.sweepToolCalls++
+	r.sweeps[key] = state
+	limit := r.deps.Template.SweepMaxToolCalls
+	return limit >= 0 && state.sweepToolCalls > limit
+}
+
+func (r *Runner) sweepEnabled(ctx context.Context) bool {
+	tpl := r.deps.Template
+	return tpl.InContextSweep && tpl.ReviewRounds() == 1 && len(GroupFilesFromContext(ctx)) > 0 && !llmloop.IsGraceRound(ctx)
+}
+
+func (r *Runner) startSweep(ctx context.Context, key string) string {
+	if !r.sweepEnabled(ctx) || r.isInSweepStage(key) {
+		return ""
+	}
+	// Wait outside the shared lock so unrelated groups can keep reviewing.
+	if pool := r.deps.CommentWorkerPool; pool != nil {
+		pool.AwaitKey(key)
+	}
+	var uncovered []string
+	for _, p := range GroupFilesFromContext(ctx) {
+		if r.deps.CommentCollector == nil || len(r.deps.CommentCollector.CommentsForPath(p)) == 0 {
+			uncovered = append(uncovered, p)
+		}
+	}
+
+	r.sweepMu.Lock()
+	r.sweeps[key] = sweepState{sweepTriggered: true}
+	r.sweepMu.Unlock()
+
+	limit := r.deps.Template.SweepMaxToolCalls
+	fmt.Fprintf(stdout.Writer(), "[ocr] Coverage sweep for %q: %d file(s) without comments, lookup limit %d\n", key, len(uncovered), limit)
+	var prompt strings.Builder
+	prompt.WriteString("Perform ONE focused coverage sweep beyond the initial review plan. ")
+	if len(uncovered) > 0 {
+		prompt.WriteString("Files in <review_files> with zero comments (a clean file needs no comment):\n")
+		for _, p := range uncovered {
+			fmt.Fprintf(&prompt, "- %q\n", p)
+		}
+	}
+	prompt.WriteString("Check modified files, functions and hunks not yet covered, error paths, missing guards or feature flags, resource leaks, and cross-file contracts. " +
+		"Reuse code already read in this conversation. Do NOT re-read those files. ")
+	if limit >= 0 {
+		fmt.Fprintf(&prompt, "Use at most %d additional targeted tool lookups, only for concrete unanswered questions. ", limit)
+	} else {
+		prompt.WriteString("Use targeted lookups only for concrete unanswered questions. ")
+	}
+	prompt.WriteString("Do not repeat reported issues or invent style, formatting or speculative nits. Submit only concrete missed defects via code_comment, then call task_done.")
+	return prompt.String()
 }
 
 func NewRunner(deps Deps) *Runner {
-	runner := &Runner{deps: deps}
+	runner := &Runner{deps: deps, sweeps: make(map[string]sweepState)}
 	messages := make([]llmloop.MessageTemplate, 0, len(deps.Template.MemoryCompressionTask.Messages))
 	for _, message := range deps.Template.MemoryCompressionTask.Messages {
 		messages = append(messages, llmloop.MessageTemplate{Role: message.Role, Content: message.Content})
@@ -82,18 +217,21 @@ func NewRunner(deps Deps) *Runner {
 	}, llmloop.Task{
 		ToolDefs: deps.MainToolDefs,
 		ExecuteTool: func(ctx context.Context, key string, call llm.ToolCall, record *session.TaskRecord, thinking string) llmloop.ToolOutcome {
+			name := call.Function.Name
+			if name != "code_comment" && name != "task_done" && runner.sweepBudgetExceeded(key) {
+				return llmloop.ToolOutcome{Action: llmloop.Continue, Content: "Sweep tool budget reached. Do not run further searches or file reads; submit any remaining confirmed high-value findings via code_comment and call task_done."}
+			}
 			checkpoint := runner.executeToolCall(ctx, key, call, record, thinking)
-			action := llmloop.Continue
 			if checkpoint.Failed {
-				action = llmloop.Fail
-			} else if checkpoint.Completed {
-				action = llmloop.Complete
+				return llmloop.ToolOutcome{Content: checkpoint.Data, Action: llmloop.Fail}
 			}
-			content := checkpoint.Data
-			if action == llmloop.Complete {
-				content = "Task completed successfully."
+			if checkpoint.Completed {
+				if prompt := runner.startSweep(ctx, key); prompt != "" {
+					return llmloop.ToolOutcome{Content: prompt, Action: llmloop.Continue}
+				}
+				return llmloop.ToolOutcome{Content: "Task completed successfully.", Action: llmloop.Complete}
 			}
-			return llmloop.ToolOutcome{Content: content, Action: action}
+			return llmloop.ToolOutcome{Content: checkpoint.Data, Action: llmloop.Continue}
 		},
 		MaxRounds:            deps.Template.MaxToolRequestTimes,
 		MaxContextTokens:     deps.Template.MaxTokens,
@@ -116,6 +254,14 @@ func NewRunner(deps Deps) *Runner {
 }
 
 func (r *Runner) RunMainTask(ctx context.Context, messages []llm.Message, taskKey string) (bool, llmloop.MainLoopStop, error) {
+	if r.sweepEnabled(ctx) {
+		// Also clear interrupted sweeps before a retry reuses this group key.
+		defer func() {
+			r.sweepMu.Lock()
+			delete(r.sweeps, taskKey)
+			r.sweepMu.Unlock()
+		}()
+	}
 	result, err := r.Run(ctx, messages, taskKey)
 	if result.StopReason == llmloop.StopMaxRounds || result.StopReason == llmloop.StopTokenBudget {
 		r.recordGraceRoundLimit(taskKey, result.StopReason, result.Completed)

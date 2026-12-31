@@ -117,6 +117,10 @@ type Args struct {
 	// injected into plan and main_task prompts via {{requirement_background}}.
 	Background string
 
+	// ExtraSystemPrompt is an optional guidance block appended to system messages
+	// for plan and main review tasks (for example, MCP tool routing guidance).
+	ExtraSystemPrompt string
+
 	// Model is the resolved model name used by every LLM request this run
 	// makes. The template carries no per-phase model override, so plan,
 	// main_task, memory compression, re-location and review filter all send
@@ -182,16 +186,17 @@ type RuntimeConfig struct {
 
 // Agent coordinates diff-based review groups and delegates tool use to llmloop.Runner.
 type Agent struct {
-	args            Args
-	diffs           []model.Diff // parsed diffs
-	totalInsertions int64
-	totalDeletions  int64
-	currentDate     string
-	session         *session.SessionHistory
-	subtaskFailed   int64 // count of failed subtasks, accessed atomically
-	runner          *reviewtask.Runner
-	resumeInfo      *ResumeInfo
-	budgetExceeded  atomic.Bool // set when a token/tool-call budget gate stopped dispatch
+	args               Args
+	diffs              []model.Diff // parsed diffs
+	totalInsertions    int64
+	totalDeletions     int64
+	currentDate        string
+	session            *session.SessionHistory
+	subtaskFailed      int64 // count of failed subtasks, accessed atomically
+	runner             *reviewtask.Runner
+	resumeInfo         *ResumeInfo
+	reusedCommentCount int
+	budgetExceeded     atomic.Bool // set when a token/tool-call budget gate stopped dispatch
 
 	fileGroups []FileGroup // semantic grouping result, stored for JSON output
 
@@ -874,6 +879,9 @@ dispatchLoop:
 		return a.args.CommentCollector.Comments(), ctxErr
 	}
 
+	// Run PR-wide consolidation, deduplication, and noise filtering once all groups finish.
+	a.executePRConsolidator(ctx)
+
 	if dispatched == 0 {
 		return a.args.CommentCollector.Comments(), nil
 	}
@@ -947,6 +955,8 @@ func (a *Agent) applyResume(diffs []model.Diff) []model.Diff {
 	}
 
 	rerun := countDispatchable(toDispatch)
+	// Reused comments belong in the output but must never enter a new prompt.
+	a.reusedCommentCount = a.args.CommentCollector.Snapshot()
 	a.resumeInfo = &ResumeInfo{
 		ResumedFrom:   resume.SessionID,
 		ReusedFiles:   reused,
@@ -1429,7 +1439,20 @@ func (a *Agent) buildMainTaskMessages(rule, changeFiles, diffs, planResult, conf
 		if confirmed == "" {
 			content = stripEmptyConfirmedBlock(content)
 		}
-		messages = append(messages, llm.NewTextMessage(m.Role, replacer.Replace(content)))
+		rendered := replacer.Replace(content)
+		if a.args.ExtraSystemPrompt != "" {
+			if m.Role == "system" {
+				rendered += "\n\n" + a.args.ExtraSystemPrompt
+			} else if m.Role == "user" && strings.Contains(rendered, "code_search") {
+				if strings.Contains(a.args.ExtraSystemPrompt, "`zvec_grep_rg`") {
+					rendered = strings.ReplaceAll(rendered, "`code_search`", "`zvec_grep_find_definition`/`zvec_grep_callers`/`zvec_grep_search`/`zvec_grep_rg`")
+				} else {
+					// Reinforce indexed retrieval routing next to language rules that mention code_search.
+					rendered += "\n\n<retrieval_routing>\nWhere review rules mention `code_search`, prefer the indexed `zvec_grep_*` tools described in the system instructions first; use `code_search` for exhaustive literal/regex verification or `side: \"base\"` lookups.\n</retrieval_routing>"
+				}
+			}
+		}
+		messages = append(messages, llm.NewTextMessage(m.Role, rendered))
 	}
 	return messages
 }
@@ -1504,13 +1527,58 @@ func diffsChurn(diffs []model.Diff) (total, maxFile int64) {
 	return total, maxFile
 }
 
-// executeGroupSubtask performs the Plan Phase + Main Loop for a file group. It
-// returns (completed, stop, err): a hard Go error (err) for provider/config/ctx
-// failures the caller classifies via classifyItemError, or a structured *stop
-// for a non-error early exit (token budget, main-loop stop) carrying the manifest
-// class recorded at its trigger point. A completed review returns (true, nil, nil).
+// executeGroupSubtask performs the Plan Phase + Main Loop for a file group.
+// When ParallelReviewPasses >= 2 (and filtering is enabled), it runs N independent
+// parallel single-round review passes (Reviewer_A, Reviewer_B, ...) whose findings
+// are later synthesized by executePRConsolidator using consensus voting.
 func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *subtaskStop, error) {
+	passes := a.args.Template.ParallelReviewPasses
+	if passes >= 2 && !a.args.SkipFilter {
+		type passOutcome struct {
+			completed bool
+			stop      *subtaskStop
+			err       error
+		}
+		labels := make([]string, passes)
+		for i := 0; i < passes; i++ {
+			labels[i] = fmt.Sprintf("Reviewer_%c", 'A'+i)
+		}
+		outcomes := make([]passOutcome, len(labels))
+		var wg sync.WaitGroup
+		for i, label := range labels {
+			wg.Add(1)
+			go func(idx int, passLabel string) {
+				defer wg.Done()
+				c, s, e := a.executeGroupSubtaskPass(ctx, g, passLabel)
+				outcomes[idx] = passOutcome{completed: c, stop: s, err: e}
+			}(i, label)
+		}
+		wg.Wait()
+		for _, o := range outcomes {
+			if o.completed {
+				return true, nil, nil
+			}
+		}
+		for _, o := range outcomes {
+			if o.err != nil {
+				return false, o.stop, o.err
+			}
+		}
+		for _, o := range outcomes {
+			if o.stop != nil {
+				return false, o.stop, nil
+			}
+		}
+		return false, nil, nil
+	}
+	return a.executeGroupSubtaskPass(ctx, g, "")
+}
+
+// executeGroupSubtaskPass runs one Plan Phase + Main Loop pass for a file group.
+func (a *Agent) executeGroupSubtaskPass(ctx context.Context, g FileGroup, passLabel string) (bool, *subtaskStop, error) {
+	ctx = reviewtask.WithReviewerLabel(ctx, passLabel)
 	groupKey := fileGroupKey(g.Diffs)
+	poolKey := reviewtask.PoolKeyForPass(groupKey, passLabel)
 	ctx, span := telemetry.StartSpan(ctx, "subtask.execute.group."+groupKey)
 	defer span.End()
 
@@ -1561,12 +1629,22 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 	}
 
 	maxRounds := a.args.Template.ReviewRounds()
+	// Dual independent passes replace sequential round-2 scraping with two parallel
+	// round-1 passes, keeping total token cost comparable while providing consensus.
+	if passLabel != "" {
+		maxRounds = 1
+	}
 
 	// Per-path baselines for concurrency-safe round-delta computation.
 	baseline := make(map[string]int, len(g.Diffs))
+	groupPaths := make([]string, 0, len(g.Diffs))
 	for _, d := range g.Diffs {
-		baseline[d.NewPath] = len(a.args.CommentCollector.CommentsForPath(d.NewPath))
+		if p := tool.NormalizeCommentPath(d.NewPath); p != "" {
+			groupPaths = append(groupPaths, p)
+			baseline[p] = len(a.args.CommentCollector.CommentsForPath(p))
+		}
 	}
+	ctx = reviewtask.WithGroupFiles(ctx, groupPaths)
 
 	var (
 		confirmed []model.LlmComment
@@ -1619,7 +1697,12 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 			defer mainSpan.End()
 			telemetry.SetAttr(mainSpan, "group.label", groupKey)
 			telemetry.SetAttr(mainSpan, "round", round)
-			completed, stop, err := a.runner.RunMainTask(ctx, messages, groupKey)
+			stage := "primary"
+			if maxRounds >= 2 {
+				stage = fmt.Sprintf("round%d", round)
+			}
+			roundCtx := reviewtask.WithReviewStage(ctx, stage)
+			completed, stop, err := a.runner.RunMainTask(roundCtx, messages, poolKey)
 			if err != nil {
 				mainSpan.SetStatus(codes.Error, err.Error())
 				mainSpan.RecordError(err)
@@ -1639,18 +1722,19 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 
 		// Drain async comment workers before computing deltas.
 		if a.args.CommentWorkerPool != nil {
-			a.args.CommentWorkerPool.AwaitKey(groupKey)
+			a.args.CommentWorkerPool.AwaitKey(poolKey)
 		}
-		a.executeGroupReviewFilter(ctx, g, baseline)
+		// Per-group diff-only filter is superseded by PR-wide executePRConsolidator
+		// after all groups finish (which deduplicates across groups and filters noise).
 
 		// Compute newly confirmed comments from this round.
 		var newlyConfirmed []model.LlmComment
-		for _, d := range g.Diffs {
-			all := a.args.CommentCollector.CommentsForPath(d.NewPath)
-			if b := baseline[d.NewPath]; len(all) > b {
+		for _, p := range groupPaths {
+			all := a.args.CommentCollector.CommentsForPath(p)
+			if b := baseline[p]; len(all) > b {
 				newlyConfirmed = append(newlyConfirmed, all[b:]...)
 			}
-			baseline[d.NewPath] = len(all)
+			baseline[p] = len(all)
 		}
 		confirmed = append(confirmed, newlyConfirmed...)
 
@@ -1883,7 +1967,11 @@ func (a *Agent) buildGroupPlanMessages(concatenatedDiffs, changeFiles, rule stri
 	)
 	messages := make([]llm.Message, 0, len(pt.Messages))
 	for _, m := range pt.Messages {
-		messages = append(messages, llm.NewTextMessage(m.Role, replacer.Replace(m.Content)))
+		rendered := replacer.Replace(m.Content)
+		if m.Role == "system" && a.args.ExtraSystemPrompt != "" {
+			rendered += "\n\n" + a.args.ExtraSystemPrompt
+		}
+		messages = append(messages, llm.NewTextMessage(m.Role, rendered))
 	}
 	return messages
 }
@@ -1900,12 +1988,13 @@ func (a *Agent) executeGroupPlanPhase(ctx context.Context, g FileGroup, concaten
 	}
 
 	gk := fileGroupKey(g.Diffs)
-	fs := a.session.GetOrCreateFileSession(gk)
+	sessionKeyTarget := reviewtask.PoolKeyForPass(gk, reviewtask.ReviewerLabelFromContext(ctx))
+	fs := a.session.GetOrCreateFileSession(sessionKeyTarget)
 	rec := fs.AppendTaskRecord(session.PlanTask, messages)
 	ctx = llm.ContextWithSessionKey(ctx,
-		llm.SessionTaskKey(a.session.SessionID, string(session.PlanTask), gk))
+		llm.SessionTaskKey(a.session.SessionID, string(session.PlanTask), sessionKeyTarget))
 	startTime := time.Now()
-	reqCtx := llm.WithRequestMeta(ctx, a.newRequestMeta(gk, session.PlanTask, rec.RequestNo))
+	reqCtx := llm.WithRequestMeta(ctx, a.newRequestMeta(sessionKeyTarget, session.PlanTask, rec.RequestNo))
 
 	_, llmSpan := telemetry.StartLLMSpan(ctx, a.args.Model)
 	resp, err := a.args.LLMClient.CompletionsWithCtx(reqCtx, llm.ChatRequest{

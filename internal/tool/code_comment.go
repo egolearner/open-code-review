@@ -152,10 +152,10 @@ func parseCommentsInner(args map[string]any, defaultPath string) ([]model.LlmCom
 			cm.Severity = normalizeCodeCommentSeverity(severity)
 		}
 		if pathVal, ok := obj["path"].(string); ok && pathVal != "" {
-			cm.Path = normalizeCommentPath(pathVal)
+			cm.Path = NormalizeCommentPath(pathVal)
 		}
 		if cm.Path == "" {
-			cm.Path = normalizeCommentPath(defaultPath)
+			cm.Path = NormalizeCommentPath(defaultPath)
 		}
 
 		if cm.Path == "" || cm.Content == "" {
@@ -167,7 +167,8 @@ func parseCommentsInner(args map[string]any, defaultPath string) ([]model.LlmCom
 	return comments, repair, ""
 }
 
-func normalizeCommentPath(p string) string {
+// NormalizeCommentPath gives group files and collected comments the same lookup key.
+func NormalizeCommentPath(p string) string {
 	if p == "" {
 		return ""
 	}

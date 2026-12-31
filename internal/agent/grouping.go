@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -113,6 +114,17 @@ func groupDiffs(ctx context.Context, diffs []model.Diff, client llm.LLMClient, m
 	local, certain := analysis.localGroups(tpl, totalChanged)
 	if sessOpts != nil && tokenLimit > 0 {
 		analysis.promptFits = sessOpts.promptFits
+	}
+	if fixedPath := strings.TrimSpace(os.Getenv("OCR_FIXED_GROUPS_FILE")); fixedPath != "" {
+		fixedKey := strings.TrimSpace(os.Getenv("OCR_FIXED_GROUPS_KEY"))
+		fixed, err := loadFixedGroups(fixedPath, fixedKey, diffs)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[ocr] ERROR: failed to load fixed groups (%v); falling back to deterministic single-file groups\n", err)
+			return groupDiffsResult{groups: toSingleFileGroups(diffs)}
+		}
+		validated := analysis.validate(fixed)
+		fmt.Fprintf(os.Stderr, "[ocr] Using fixed file grouping (%d groups, key=%s)\n", len(validated), fixedKey)
+		return groupDiffsResult{groups: validated}
 	}
 	ask := !certain && client != nil && tpl.GroupingTask != nil && len(tpl.GroupingTask.Messages) > 0
 	candidates := 0
@@ -376,4 +388,68 @@ func toSingleFileGroups(diffs []model.Diff) []FileGroup {
 		})
 	}
 	return groups
+}
+
+// loadFixedGroups loads a pre-authored file partition from OCR_FIXED_GROUPS_FILE.
+// When key is non-empty, the JSON file is parsed as map[string][]FileGroupInfo and
+// looked up by key; otherwise it is parsed directly as []FileGroupInfo.
+func loadFixedGroups(path, key string, diffs []model.Diff) ([]indexGroup, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %q: %w", path, err)
+	}
+	var specs []FileGroupInfo
+	if key != "" {
+		var byKey map[string][]FileGroupInfo
+		if err := json.Unmarshal(raw, &byKey); err != nil {
+			return nil, fmt.Errorf("parse fixed groups map %q: %w", path, err)
+		}
+		var ok bool
+		specs, ok = byKey[key]
+		if !ok {
+			return nil, fmt.Errorf("fixed groups key %q not found in %q", key, path)
+		}
+	} else {
+		if err := json.Unmarshal(raw, &specs); err != nil {
+			return nil, fmt.Errorf("parse fixed groups list %q: %w", path, err)
+		}
+	}
+	if len(specs) == 0 {
+		return nil, fmt.Errorf("fixed groups empty for key %q in %q", key, path)
+	}
+
+	idxByPath := make(map[string]int, len(diffs))
+	for i, d := range diffs {
+		idxByPath[d.NewPath] = i
+	}
+	seen := make([]bool, len(diffs))
+	var groups []indexGroup
+	for _, g := range specs {
+		label := strings.TrimSpace(g.Label)
+		if label == "" {
+			label = "fixed group"
+		}
+		var indices []int
+		for _, fp := range g.Files {
+			idx, ok := idxByPath[fp]
+			if !ok || seen[idx] {
+				continue
+			}
+			seen[idx] = true
+			indices = append(indices, idx)
+		}
+		if len(indices) > 0 {
+			groups = append(groups, indexGroup{Label: label, Indices: indices})
+		}
+	}
+	if len(groups) == 0 {
+		return nil, fmt.Errorf("no fixed group files matched diff paths for key %q", key)
+	}
+	// Ensure any diff not explicitly listed still gets reviewed deterministically.
+	for i, d := range diffs {
+		if !seen[i] {
+			groups = append(groups, indexGroup{Label: d.NewPath, Indices: []int{i}})
+		}
+	}
+	return groups, nil
 }

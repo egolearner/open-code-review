@@ -27,6 +27,9 @@ type Template struct {
 	GroupingMinFiles            int              `json:"GROUPING_MIN_FILES"`
 	GroupingBundleLineThreshold int              `json:"GROUPING_BUNDLE_LINE_THRESHOLD"`
 	MaxReviewRounds             int              `json:"MAX_REVIEW_ROUNDS"`
+	ParallelReviewPasses        int              `json:"PARALLEL_REVIEW_PASSES,omitempty"`
+	InContextSweep              bool             `json:"IN_CONTEXT_SWEEP"`
+	SweepMaxToolCalls           int              `json:"SWEEP_MAX_TOOL_CALLS"`
 	ReLocationTask              *LlmConversation `json:"RE_LOCATION_TASK,omitempty"`
 	ReviewFilterTask            *LlmConversation `json:"REVIEW_FILTER_TASK,omitempty"`
 	GroupingTask                *LlmConversation `json:"GROUPING_TASK,omitempty"`
@@ -170,6 +173,9 @@ type templateManifest struct {
 	GroupingMinFiles            int                   `json:"GROUPING_MIN_FILES"`
 	GroupingBundleLineThreshold int                   `json:"GROUPING_BUNDLE_LINE_THRESHOLD"`
 	MaxReviewRounds             int                   `json:"MAX_REVIEW_ROUNDS"`
+	ParallelReviewPasses        int                   `json:"PARALLEL_REVIEW_PASSES,omitempty"`
+	InContextSweep              bool                  `json:"IN_CONTEXT_SWEEP"`
+	SweepMaxToolCalls           int                   `json:"SWEEP_MAX_TOOL_CALLS"`
 	ReLocationTask              *manifestConversation `json:"RE_LOCATION_TASK,omitempty"`
 	ReviewFilterTask            *manifestConversation `json:"REVIEW_FILTER_TASK,omitempty"`
 	GroupingTask                *manifestConversation `json:"GROUPING_TASK,omitempty"`
@@ -222,6 +228,9 @@ func LoadDefault() (*Template, error) {
 	tpl.GroupingMinFiles = m.GroupingMinFiles
 	tpl.GroupingBundleLineThreshold = m.GroupingBundleLineThreshold
 	tpl.MaxReviewRounds = m.MaxReviewRounds
+	tpl.ParallelReviewPasses = m.ParallelReviewPasses
+	tpl.InContextSweep = m.InContextSweep
+	tpl.SweepMaxToolCalls = m.SweepMaxToolCalls
 
 	if tpl.MainTask, err = resolveConversation(m.MainTask); err != nil {
 		return nil, fmt.Errorf("MAIN_TASK: %w", err)

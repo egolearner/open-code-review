@@ -250,6 +250,9 @@ func TestLoadDefault_FieldsPopulated(t *testing.T) {
 	if tpl.MaxToolRequestTimes != 100 {
 		t.Errorf("MaxToolRequestTimes = %d, want 100", tpl.MaxToolRequestTimes)
 	}
+	if tpl.ParallelReviewPasses != 1 || tpl.MaxReviewRounds != 2 || tpl.InContextSweep || tpl.SweepMaxToolCalls != 4 {
+		t.Errorf("review defaults: passes=%d rounds=%d sweep=%t lookups=%d", tpl.ParallelReviewPasses, tpl.MaxReviewRounds, tpl.InContextSweep, tpl.SweepMaxToolCalls)
+	}
 	if tpl.PlanModeLineThreshold != 50 {
 		t.Errorf("PlanModeLineThreshold = %d, want 50", tpl.PlanModeLineThreshold)
 	}

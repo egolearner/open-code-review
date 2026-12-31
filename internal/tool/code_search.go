@@ -24,10 +24,12 @@ const (
 	SearchExcerptHint    = "Matching lines over 512 bytes show only a window around the first match. To see another part of a long line, search for text there."
 )
 
-// CodeSearchProvider performs text search across the repository using git grep.
+// CodeSearchProvider performs text search across the repository using git grep,
+// or an optional external indexed search backend (such as zvec-grep MCP) for head-side queries.
 type CodeSearchProvider struct {
 	FileReader *FileReader
 	Access     *CodeAccess
+	Backend    func(ctx context.Context, searchText string, filePatterns []string, caseSensitive bool, usePerlRegexp bool) (string, bool, error)
 }
 
 func NewCodeSearch(fr *FileReader) *CodeSearchProvider { return &CodeSearchProvider{FileReader: fr} }
@@ -72,6 +74,14 @@ func (p *CodeSearchProvider) execute(ctx context.Context, args map[string]any) (
 
 	if message := ValidateSearchText(searchText, usePerlRegexp); message != "" {
 		return message, nil
+	}
+
+	side, _ := args["side"].(string)
+	trimmedSide := strings.TrimSpace(side)
+	if p.Backend != nil && !strings.EqualFold(trimmedSide, "old") && !strings.EqualFold(trimmedSide, "base") {
+		if out, handled, err := p.Backend(ctx, searchText, pathspec, caseSensitive, usePerlRegexp); err == nil && handled {
+			return out, nil
+		}
 	}
 
 	result, err := p.gitGrep(ctx, searchText, caseSensitive, usePerlRegexp, pathspec)

@@ -47,6 +47,45 @@ func TestComparisonPlanningReferences(test *testing.T) {
 	}
 }
 
+func TestGroupCommentStages(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		rounds        int
+		first, second string
+	}{
+		{"warm", 1, "primary", "sweep"},
+		{"cold", 2, "round1", "round2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collector := tool.NewCommentCollector()
+			reg := tool.NewRegistry()
+			reg.Register(&tool.CodeCommentProvider{Collector: collector})
+			tpl := budgetAgentTestTemplate()
+			tpl.MaxReviewRounds = tc.rounds
+			tpl.InContextSweep = true
+			client := &fakeAgentClient{responses: []*llm.ChatResponse{
+				codeCommentResponse("f0.go"), agentTaskDoneResponse(),
+				codeCommentResponse("f0.go"), agentTaskDoneResponse(),
+			}}
+			a := New(Args{
+				RepoDir: t.TempDir(), Model: "fake", LLMClient: client, Template: tpl,
+				Tools: reg, CommentCollector: collector,
+				MainToolDefs: []llm.ToolDef{
+					{Type: "function", Function: llm.FunctionDef{Name: "code_comment"}},
+					{Type: "function", Function: llm.FunctionDef{Name: "task_done"}},
+				},
+			})
+			t.Cleanup(func() { _ = a.Session().Finalize() })
+			a.diffs = makeBudgetDiffs(1)
+			done, stop, err := a.executeGroupSubtaskPass(t.Context(), FileGroup{Diffs: a.diffs}, "")
+			got := collector.Comments()
+			if !done || err != nil || stop != nil || len(got) != 2 || got[0].Stage != tc.first || got[1].Stage != tc.second {
+				t.Fatalf("done=%v stop=%v err=%v comments=%+v", done, stop, err, got)
+			}
+		})
+	}
+}
+
 type fakeAgentClient struct {
 	responses []*llm.ChatResponse
 	calls     int

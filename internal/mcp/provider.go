@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/tool"
@@ -18,6 +20,7 @@ import (
 type Provider struct {
 	toolName string
 	client   *Client
+	repoDir  string
 }
 
 func (p *Provider) Tool() tool.Tool {
@@ -25,6 +28,29 @@ func (p *Provider) Tool() tool.Tool {
 }
 
 func (p *Provider) Execute(ctx context.Context, args map[string]any) (string, error) {
+	if strings.HasPrefix(p.toolName, "zvec_grep_") && p.repoDir != "" {
+		patched := make(map[string]any, len(args)+1)
+		maps.Copy(patched, args)
+		absRepo, err := filepath.Abs(p.repoDir)
+		if err != nil {
+			absRepo = p.repoDir
+		}
+		root, _ := patched["root"].(string)
+		root = strings.TrimSpace(root)
+		// Always pin root to the reviewed repository unless the model passed a valid subpath inside it.
+		keepSubpath := false
+		if root != "" && filepath.IsAbs(root) {
+			cleanRoot := filepath.Clean(root)
+			if cleanRoot == absRepo || strings.HasPrefix(cleanRoot, absRepo+string(filepath.Separator)) {
+				patched["root"] = cleanRoot
+				keepSubpath = true
+			}
+		}
+		if !keepSubpath {
+			patched["root"] = absRepo
+		}
+		args = patched
+	}
 	return p.client.CallTool(ctx, p.toolName, args)
 }
 
@@ -32,6 +58,12 @@ func (p *Provider) Execute(ctx context.Context, args map[string]any) (string, er
 // When allowedTools is non-empty, only tools whose names appear in the list are registered.
 // Tools whose names conflict with built-in or already-registered tools are skipped with a warning.
 func RegisterAll(reg *tool.Registry, c *Client, allowedTools []string) {
+	RegisterAllWithRepoDir(reg, c, allowedTools, "")
+}
+
+// RegisterAllWithRepoDir registers tools from the MCP client into the tool registry
+// and binds repoDir so workspace-scoped zvec-grep tools default their root argument.
+func RegisterAllWithRepoDir(reg *tool.Registry, c *Client, allowedTools []string, repoDir string) {
 	allowed := make(map[string]struct{}, len(allowedTools))
 	for _, name := range allowedTools {
 		allowed[name] = struct{}{}
@@ -57,6 +89,7 @@ func RegisterAll(reg *tool.Registry, c *Client, allowedTools []string) {
 		reg.Register(&Provider{
 			toolName: t.Name,
 			client:   c,
+			repoDir:  repoDir,
 		})
 	}
 
@@ -83,11 +116,39 @@ func ToToolDef(t *mcp.Tool) llm.ToolDef {
 		fmt.Fprintf(os.Stderr, "[ocr] WARNING: MCP tool %q has unexpected InputSchema type %T, using empty object schema\n", t.Name, t.InputSchema)
 	}
 
+	desc := t.Description
+	if strings.HasPrefix(t.Name, "zvec_grep_") {
+		// Make root optional in the schema because Execute defaults it to repoDir.
+		if reqRaw, ok := params["required"]; ok {
+			switch req := reqRaw.(type) {
+			case []any:
+				filtered := make([]any, 0, len(req))
+				for _, item := range req {
+					if s, ok := item.(string); ok && s == "root" {
+						continue
+					}
+					filtered = append(filtered, item)
+				}
+				params["required"] = filtered
+			case []string:
+				filtered := make([]string, 0, len(req))
+				for _, s := range req {
+					if s == "root" {
+						continue
+					}
+					filtered = append(filtered, s)
+				}
+				params["required"] = filtered
+			}
+		}
+		desc += " Note: 'root' is optional and defaults to the reviewed repository root."
+	}
+
 	return llm.ToolDef{
 		Type: "function",
 		Function: llm.FunctionDef{
 			Name:        t.Name,
-			Description: t.Description,
+			Description: desc,
 			Parameters:  params,
 		},
 	}

@@ -11,11 +11,13 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/alibaba/open-code-review/internal/agent"
 	"github.com/alibaba/open-code-review/internal/config/rules"
+	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/config/toolsconfig"
 	"github.com/alibaba/open-code-review/internal/diff"
 	"github.com/alibaba/open-code-review/internal/llm"
@@ -210,6 +212,7 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		return err
 	}
 	cc.Template.ApplyEffort(effort)
+	applyReviewOverrides(cc.Template)
 
 	llmIdentity := &jsonLLMIdentity{
 		Provider: rt.Provider,
@@ -249,9 +252,22 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 	}
 	defer closeReviewMCPClients(mcpClients)
 
-	mcpToolDefs := mcp.CollectToolDefs(mcpClients, tools)
-	planToolDefs = append(planToolDefs, mcpToolDefs...)
-	mainToolDefs = append(mainToolDefs, mcpToolDefs...)
+	var mcpToolDefs []llm.ToolDef
+	if zgBackedCodeSearch() {
+		// Delegate built-in code_search to zvec_grep_code_search without altering
+		// OCR's tool catalog or prompts (pure search-backend A/B comparison).
+		bindZGCodeSearchBackend(tools, mcpClients, cc.RepoDir)
+	} else {
+		mcpToolDefs = mcp.CollectToolDefs(mcpClients, tools)
+		if zgReplaceCodeSearch() && len(mcpToolDefs) > 0 {
+			planToolDefs = filterOutTool(planToolDefs, "code_search")
+			mainToolDefs = filterOutTool(mainToolDefs, "code_search")
+		}
+		planToolDefs = mergeAndAnnotateZGTools(planToolDefs, mcpToolDefs)
+		mainToolDefs = mergeAndAnnotateZGTools(mainToolDefs, mcpToolDefs)
+	}
+
+	extraSystemPrompt := zvecGrepSystemPrompt(mcpToolDefs)
 
 	ag := agent.New(agent.Args{
 		AnalysisEnabled:       opts.analysis,
@@ -276,6 +292,7 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		Provider:              rt.Provider,
 		EndpointSource:        rt.Source,
 		Background:            opts.background,
+		ExtraSystemPrompt:     extraSystemPrompt,
 		GitRunner:             cc.GitRunner,
 		Resume:                resumeState,
 		SealedInput:           codeTools.resolution,
@@ -657,20 +674,255 @@ func runPreviewContext(ctx context.Context, cc *commonContext, opts reviewOption
 	return outputPreview(preview, opts.outputFormat, out)
 }
 
+func applyReviewOverrides(tpl *template.Template) {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("OCR_MAX_REVIEW_ROUNDS"))); err == nil && n > 0 {
+		tpl.MaxReviewRounds = n
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("OCR_INCONTEXT_SWEEP"))) {
+	case "true", "1":
+		tpl.InContextSweep = true
+	case "false", "0":
+		tpl.InContextSweep = false
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("OCR_SWEEP_MAX_TOOL_CALLS"))); err == nil && n >= 0 {
+		tpl.SweepMaxToolCalls = n
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("OCR_PARALLEL_REVIEW_PASSES"))); err == nil && n > 0 {
+		tpl.ParallelReviewPasses = n
+	}
+}
+
+const (
+	defaultZvecGrepEmbedding = "local/potion-code-16m-v2"
+)
+
+func zgEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("OCR_ZG_ENABLED")), "true")
+}
+
+func zgGraphEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("OCR_ZG_GRAPH")), "true")
+}
+
+func zgReplaceCodeSearch() bool {
+	return zgEnabled() && strings.EqualFold(strings.TrimSpace(os.Getenv("OCR_ZG_REPLACE_CODE_SEARCH")), "true")
+}
+
+func zgBackedCodeSearch() bool {
+	return zgEnabled() && strings.EqualFold(strings.TrimSpace(os.Getenv("OCR_ZG_BACKED_CODE_SEARCH")), "true")
+}
+
+func bindZGCodeSearchBackend(tools *tool.Registry, clients []*mcp.Client, repoDir string) {
+	var zgClient *mcp.Client
+	for _, c := range clients {
+		if c.Name() == "zvec-grep" {
+			zgClient = c
+			break
+		}
+	}
+	if zgClient == nil {
+		return
+	}
+	regProvider, ok := tools.Get("code_search")
+	if !ok {
+		return
+	}
+	cs, ok := regProvider.(*tool.CodeSearchProvider)
+	if !ok {
+		return
+	}
+	absRepo, err := filepath.Abs(repoDir)
+	if err != nil {
+		absRepo = repoDir
+	}
+	includeGraph := zgGraphEnabled()
+	cs.Backend = func(ctx context.Context, searchText string, filePatterns []string, caseSensitive bool, usePerlRegexp bool) (string, bool, error) {
+		args := map[string]any{
+			"root":           absRepo,
+			"query":          searchText,
+			"case_sensitive": caseSensitive,
+			"regex":          usePerlRegexp,
+			"include_graph":  includeGraph,
+		}
+		if len(filePatterns) > 0 {
+			args["file_patterns"] = filePatterns
+		}
+		out, err := zgClient.CallTool(ctx, "zvec_grep_code_search", args)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[ocr] WARNING: zvec_grep_code_search failed (%v), falling back to git grep\n", err)
+			return "", false, nil
+		}
+		return out, true, nil
+	}
+	fmt.Fprintf(os.Stderr, "[ocr] Bound built-in code_search to zvec_grep_code_search (graph=%v)\n", includeGraph)
+}
+
+func filterOutTool(defs []llm.ToolDef, name string) []llm.ToolDef {
+	out := make([]llm.ToolDef, 0, len(defs))
+	for _, d := range defs {
+		if d.Function.Name == name {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// mergeAndAnnotateZGTools places zvec_grep_* tools before code_search and annotates
+// code_search as a fallback so models do not default to raw grep over indexed retrieval.
+func mergeAndAnnotateZGTools(baseDefs, mcpDefs []llm.ToolDef) []llm.ToolDef {
+	if !zgEnabled() || len(mcpDefs) == 0 {
+		return append(baseDefs, mcpDefs...)
+	}
+	hasCallers := false
+	hasCallees := false
+	for _, d := range mcpDefs {
+		if d.Function.Name == "zvec_grep_callers" {
+			hasCallers = true
+		}
+		if d.Function.Name == "zvec_grep_callees" {
+			hasCallees = true
+		}
+	}
+	fallbackPrefix := "[Fallback exact/base-side grep] Prefer `zvec_grep_find_definition` for symbol definitions/signatures and `zvec_grep_search` for hybrid cross-file code search first. Use `code_search` only for exhaustive literal/regex matching or `side: \"base\"` lookups.\n\n"
+	if hasCallers && hasCallees {
+		fallbackPrefix = "[Fallback exact/base-side grep] Prefer `zvec_grep_find_definition` for symbol definitions/signatures, `zvec_grep_callers`/`zvec_grep_callees` for resolved call sites, and `zvec_grep_search` for hybrid cross-file search first. Use `code_search` only for exhaustive literal/regex matching, verifying empty graph results, or `side: \"base\"` lookups.\n\n"
+	}
+
+	out := make([]llm.ToolDef, 0, len(baseDefs)+len(mcpDefs))
+	inserted := false
+	for _, d := range baseDefs {
+		if d.Function.Name == "code_search" {
+			if !inserted {
+				out = append(out, mcpDefs...)
+				inserted = true
+			}
+			d.Function.Description = fallbackPrefix + d.Function.Description
+		}
+		out = append(out, d)
+	}
+	if !inserted {
+		out = append(out, mcpDefs...)
+	}
+	return out
+}
+
+func zvecGrepSystemPrompt(mcpToolDefs []llm.ToolDef) string {
+	if !zgEnabled() || len(mcpToolDefs) == 0 {
+		return ""
+	}
+	hasSearch := false
+	hasDef := false
+	hasCallers := false
+	hasCallees := false
+	hasRg := false
+	for _, d := range mcpToolDefs {
+		switch d.Function.Name {
+		case "zvec_grep_search":
+			hasSearch = true
+		case "zvec_grep_find_definition":
+			hasDef = true
+		case "zvec_grep_callers":
+			hasCallers = true
+		case "zvec_grep_callees":
+			hasCallees = true
+		case "zvec_grep_rg":
+			hasRg = true
+		}
+	}
+	if !hasSearch && !hasDef {
+		return ""
+	}
+
+	var sb strings.Builder
+	if hasCallers && hasCallees {
+		sb.WriteString("## Workspace Code Retrieval (zvec-grep with Call Graph)\n")
+		sb.WriteString("An up-to-date semantic, symbol, and call-graph index is available for this repository via `zvec_grep_*` tools (`root` defaults automatically to the reviewed repository):\n")
+		sb.WriteString("- Use `zvec_grep_find_definition` first to locate a known symbol's definition or inspect its signature across files.\n")
+		sb.WriteString("- Use `zvec_grep_callers` and `zvec_grep_callees` to trace resolved call sites to or from modified functions/methods across the repository (checking caller assumptions, parameter/return contracts, error propagation, or locking). Important: empty graph results do not prove absence — verify with exact text search before claiming code is unused or has no callers.\n")
+		sb.WriteString("- Use `zvec_grep_search` (hybrid lexical + semantic search supporting `query`, `fts`, `vector`, `fuse: true`) first when locating related implementations, invariants, conventions, or cross-file usage where exact naming is uncertain.\n")
+	} else {
+		sb.WriteString("## Workspace Code Retrieval (zvec-grep)\n")
+		sb.WriteString("An up-to-date semantic and symbol index is available for this repository via `zvec_grep_*` tools (`root` defaults automatically to the reviewed repository):\n")
+		sb.WriteString("- Use `zvec_grep_find_definition` first to locate a known symbol's definition or inspect its signature across files.\n")
+		sb.WriteString("- Use `zvec_grep_search` (hybrid lexical + semantic search supporting `query`, `fts`, `vector`, `fuse: true`) first when locating related implementations, invariants, conventions, or cross-file usage where exact naming is uncertain.\n")
+	}
+	if zgReplaceCodeSearch() && hasRg {
+		sb.WriteString("- Use `zvec_grep_rg` for exhaustive literal or regular-expression text lookups.\n")
+	} else {
+		sb.WriteString("- Reserve `code_search` for exhaustive literal/regex occurrence checks or when inspecting the pre-change `base` side of the diff.\n")
+	}
+	sb.WriteString("- Treat sufficient returned snippets as already-read evidence; call `file_read` only when you need lines outside the returned range.")
+	return sb.String()
+}
+
+func effectiveMCPServers(cfg *Config) map[string]MCPServerConfig {
+	servers := make(map[string]MCPServerConfig)
+	if cfg != nil {
+		for k, v := range cfg.MCPServers {
+			servers[k] = v
+		}
+	}
+	if !zgEnabled() {
+		return servers
+	}
+	if _, exists := servers["zvec-grep"]; !exists {
+		zgBin := strings.TrimSpace(os.Getenv("OCR_ZG_BIN"))
+		if zgBin == "" {
+			fmt.Fprintf(os.Stderr, "[ocr] WARNING: OCR_ZG_ENABLED=true but OCR_ZG_BIN is empty, skipping zvec-grep MCP\n")
+			return servers
+		}
+		if _, err := os.Stat(zgBin); err != nil {
+			fmt.Fprintf(os.Stderr, "[ocr] WARNING: zvec-grep binary not found at %q: %v\n", zgBin, err)
+			return servers
+		}
+		embedding := strings.TrimSpace(os.Getenv("OCR_ZG_EMBEDDING"))
+		if embedding == "" {
+			embedding = defaultZvecGrepEmbedding
+		}
+		graphFlag := " --graph=false"
+		allowedTools := []string{"zvec_grep_search", "zvec_grep_find_definition"}
+		mcpArgs := []string{"--server", "--stdio"}
+		if zgGraphEnabled() {
+			graphFlag = " --graph=true"
+			allowedTools = append(allowedTools, "zvec_grep_callers", "zvec_grep_callees")
+		}
+		if zgBackedCodeSearch() {
+			allowedTools = []string{"zvec_grep_code_search"}
+			mcpArgs = []string{"--server", "--stdio", "--mcp-toolset", "full"}
+		} else if zgReplaceCodeSearch() {
+			allowedTools = append(allowedTools, "zvec_grep_rg")
+			mcpArgs = []string{"--server", "--stdio", "--mcp-toolset", "full"}
+		}
+		setupCmd := fmt.Sprintf(
+			"if [ -d .zvec-grep ]; then %q --index%s --rebuild -T pdf --embedding %q; else %q --index%s -T pdf --embedding %q; fi",
+			zgBin, graphFlag, embedding, zgBin, graphFlag, embedding,
+		)
+		servers["zvec-grep"] = MCPServerConfig{
+			Command: zgBin,
+			Args:    mcpArgs,
+			Setup:   setupCmd,
+			Tools:   allowedTools,
+		}
+	}
+	return servers
+}
+
 func initMCPClients(ctx context.Context, cfg *Config, tools *tool.Registry, repoDir, version string) []*mcp.Client {
-	if cfg == nil || len(cfg.MCPServers) == 0 {
+	servers := effectiveMCPServers(cfg)
+	if len(servers) == 0 {
 		return nil
 	}
 
-	mcpNames := make([]string, 0, len(cfg.MCPServers))
-	for name := range cfg.MCPServers {
+	mcpNames := make([]string, 0, len(servers))
+	for name := range servers {
 		mcpNames = append(mcpNames, name)
 	}
 	sort.Strings(mcpNames)
 
 	var clients []*mcp.Client
 	for _, name := range mcpNames {
-		serverCfg := cfg.MCPServers[name]
+		serverCfg := servers[name]
 
 		isRemote := serverCfg.Type == "remote"
 
@@ -687,7 +939,7 @@ func initMCPClients(ctx context.Context, cfg *Config, tools *tool.Registry, repo
 				continue
 			}
 			clients = append(clients, mc)
-			mcp.RegisterAll(tools, mc, serverCfg.Tools)
+			mcp.RegisterAllWithRepoDir(tools, mc, serverCfg.Tools, repoDir)
 			continue
 		}
 
@@ -696,23 +948,31 @@ func initMCPClients(ctx context.Context, cfg *Config, tools *tool.Registry, repo
 			continue
 		}
 		if serverCfg.Setup != "" {
+			setupStart := time.Now()
 			fmt.Fprintf(os.Stderr, "[ocr] Running setup for MCP server %q: %s\n", name, serverCfg.Setup)
-			setupCtx, setupCancel := context.WithTimeout(ctx, 5*time.Minute)
+			setupCtx, setupCancel := context.WithTimeout(ctx, 20*time.Minute)
 			setupCmd := shellCommand(setupCtx, serverCfg.Setup)
 			setupCmd.Dir = repoDir
 			configureProcessGroup(setupCmd)
 			output, err := setupCmd.CombinedOutput()
 			setupCancel()
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "[ocr] ERROR: MCP server %q setup command failed.\n", name)
-				fmt.Fprintf(os.Stderr, "[ocr]   Command: %s\n", serverCfg.Setup)
-				fmt.Fprintf(os.Stderr, "[ocr]   Working directory: %s\n", repoDir)
-				fmt.Fprintf(os.Stderr, "[ocr]   Error: %v\n", err)
-				if len(output) > 0 {
-					fmt.Fprintf(os.Stderr, "[ocr]   Output:\n%s\n", string(output))
+				outStr := string(output)
+				if name == "zvec-grep" && strings.Contains(outStr, "successful files remain searchable") {
+					fmt.Fprintf(os.Stderr, "[ocr] WARNING: MCP server %q setup finished with partial file failures in %s; proceeding with usable index.\n", name, time.Since(setupStart).Round(time.Millisecond))
+				} else {
+					fmt.Fprintf(os.Stderr, "[ocr] ERROR: MCP server %q setup command failed after %s.\n", name, time.Since(setupStart).Round(time.Millisecond))
+					fmt.Fprintf(os.Stderr, "[ocr]   Command: %s\n", serverCfg.Setup)
+					fmt.Fprintf(os.Stderr, "[ocr]   Working directory: %s\n", repoDir)
+					fmt.Fprintf(os.Stderr, "[ocr]   Error: %v\n", err)
+					if len(output) > 0 {
+						fmt.Fprintf(os.Stderr, "[ocr]   Output:\n%s\n", outStr)
+					}
+					fmt.Fprintf(os.Stderr, "[ocr]   Skipping MCP server %q — review will proceed without it.\n", name)
+					continue
 				}
-				fmt.Fprintf(os.Stderr, "[ocr]   Skipping MCP server %q — review will proceed without it.\n", name)
-				continue
+			} else {
+				fmt.Fprintf(os.Stderr, "[ocr] MCP server %q setup finished in %s\n", name, time.Since(setupStart).Round(time.Millisecond))
 			}
 		}
 
@@ -724,7 +984,7 @@ func initMCPClients(ctx context.Context, cfg *Config, tools *tool.Registry, repo
 			continue
 		}
 		clients = append(clients, mc)
-		mcp.RegisterAll(tools, mc, serverCfg.Tools)
+		mcp.RegisterAllWithRepoDir(tools, mc, serverCfg.Tools, repoDir)
 	}
 	return clients
 }

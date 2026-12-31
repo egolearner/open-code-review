@@ -520,6 +520,13 @@ func (r *Runner) tokenBudgetExceeded() bool {
 	return budget > 0 && r.TotalTokensUsed() > budget
 }
 
+type graceRoundKey struct{}
+
+// IsGraceRound tells tool handlers that no further model turn can consume a reply.
+func IsGraceRound(ctx context.Context) bool {
+	return ctx.Value(graceRoundKey{}) != nil
+}
+
 func (r *Runner) runGraceRound(ctx context.Context, messages []llm.Message, taskKey string, sessionID string, started bool, stop MainLoopStop) (bool, MainLoopStop, error) {
 	graceDefs := r.task.Grace.Tools
 	if len(graceDefs) == 0 {
@@ -593,6 +600,7 @@ func (r *Runner) runGraceRound(ctx context.Context, messages []llm.Message, task
 	completed := false
 	failed := false
 	thinking := resp.ReasoningContent()
+	ctx = context.WithValue(ctx, graceRoundKey{}, true)
 	for _, call := range calls {
 		checkpoint := r.executeTool(ctx, request.Tools, taskKey, call, rec, thinking)
 		completed = completed || checkpoint.Action == Complete
