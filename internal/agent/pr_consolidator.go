@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alibaba/open-code-review/internal/llm"
@@ -57,12 +59,12 @@ var prConsolidatorTools = []llm.ToolDef{
 							"properties": map[string]any{
 								"source_ids": map[string]any{
 									"type":        "array",
-									"description": "Original candidate IDs (e.g. ['c-0'] or ['c-1', 'c-4'] if merged) that formed this final comment.",
+									"description": "Original candidate IDs (e.g. ['c-0'] to keep unchanged, or ['c-1', 'c-4'] when merging).",
 									"items":       map[string]any{"type": "string"},
 								},
 								"path": map[string]any{
 									"type":        "string",
-									"description": "Exact repository-relative file path from the source candidate(s).",
+									"description": "Exact repository-relative file path when merging or revising. Omit when keeping a single source_id verbatim.",
 								},
 								"start_line": map[string]any{"type": "integer"},
 								"end_line":   map[string]any{"type": "integer"},
@@ -76,10 +78,10 @@ var prConsolidatorTools = []llm.ToolDef{
 								},
 								"content": map[string]any{
 									"type":        "string",
-									"description": "Clear, concise, self-contained technical review comment. When merging overlapping/related comments on the same file, preserve every distinct technical point clearly.",
+									"description": "Required only when merging 2+ source_ids or revising text. Omit when keeping a single source_id verbatim.",
 								},
 							},
-							"required": []any{"source_ids", "path", "content", "category", "severity"},
+							"required": []any{"source_ids"},
 						},
 					},
 				},
@@ -97,6 +99,61 @@ type consolidatorFinalComment struct {
 	Category  string   `json:"category"`
 	Severity  string   `json:"severity"`
 	Content   string   `json:"content"`
+}
+
+func (fc *consolidatorFinalComment) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if len(data) > 0 && data[0] == '{' {
+		type plain consolidatorFinalComment
+		return json.Unmarshal(data, (*plain)(fc))
+	}
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("expected a non-empty candidate ID")
+	}
+	*fc = consolidatorFinalComment{SourceIDs: []string{id}}
+	return nil
+}
+
+type consolidatorChunkResult struct {
+	comments  []model.LlmComment
+	succeeded bool
+	splits    int
+	failOpens int
+}
+
+func (a *Agent) runConsolidatorChunk(ctx context.Context, chunk []model.LlmComment, key string, primaryPaths map[string]bool) consolidatorChunkResult {
+	if ctx.Err() != nil {
+		return consolidatorChunkResult{}
+	}
+	comments, ok := a.runConsolidatorCall(ctx, chunk, key, primaryPaths)
+	if ok {
+		return consolidatorChunkResult{comments: comments, succeeded: true}
+	}
+	if len(chunk) < minConsolidatorSplitSize || ctx.Err() != nil {
+		return consolidatorChunkResult{comments: chunk, failOpens: 1}
+	}
+
+	// Both retries share the original slot so they cannot deadlock a full semaphore.
+	result := consolidatorChunkResult{splits: 1}
+	for j, half := range splitConsolidatorCandidates(chunk) {
+		if ctx.Err() != nil {
+			break
+		}
+		comments, ok := a.runConsolidatorCall(ctx, half, fmt.Sprintf("%s_retry_%d", key, j), primaryPaths)
+		if ok {
+			result.succeeded = true
+		} else {
+			result.failOpens++
+			comments = half
+		}
+		result.comments = append(result.comments, comments...)
+	}
+	return result
 }
 
 func (a *Agent) executePRConsolidator(ctx context.Context) bool {
@@ -122,43 +179,48 @@ func (a *Agent) executePRConsolidator(ctx context.Context) bool {
 	if len(candidates) > maxConsolidatorCandidatesPerCall {
 		chunks = partitionCandidatesByFile(candidates, targetConsolidatorChunkSize)
 	}
+	results := make([]consolidatorChunkResult, len(chunks))
+	if len(chunks) == 1 {
+		results[0] = a.runConsolidatorChunk(ctx, chunks[0], "__pr_consolidator__", primaryPaths)
+	} else {
+		concurrency := a.args.MaxConcurrency
+		if concurrency <= 0 {
+			concurrency = 8
+		}
+		sem := make(chan struct{}, concurrency)
+		var wg sync.WaitGroup
+	dispatch:
+		for i, chunk := range chunks {
+			if ctx.Err() != nil {
+				break
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break dispatch
+			}
+			wg.Go(func() {
+				defer func() { <-sem }()
+				key := fmt.Sprintf("__pr_consolidator_chunk_%d__", i)
+				results[i] = a.runConsolidatorChunk(ctx, chunk, key, primaryPaths)
+			})
+		}
+		wg.Wait()
+	}
 	var final []model.LlmComment
 	var splits, failOpens int
 	anySucceeded := false
-	attempt := func(chunk []model.LlmComment, key string, allowSplit bool) (needsSplit bool) {
-		comments, ok := a.runConsolidatorCall(ctx, chunk, key, primaryPaths)
-		switch {
-		case ok:
-			anySucceeded = true
-		case allowSplit && len(chunk) >= minConsolidatorSplitSize && ctx.Err() == nil:
-			return true
-		default:
-			failOpens++
-			comments = chunk
-		}
-		final = append(final, comments...)
-		return false
-	}
-	for i, chunk := range chunks {
-		if ctx.Err() != nil {
-			return false
-		}
-		key := "__pr_consolidator__"
-		if len(chunks) > 1 {
-			key = fmt.Sprintf("__pr_consolidator_chunk_%d__", i)
-		}
-		if attempt(chunk, key, true) {
-			splits++
-			for j, half := range splitConsolidatorCandidates(chunk) {
-				if ctx.Err() != nil {
-					return false
-				}
-				attempt(half, fmt.Sprintf("%s_retry_%d", key, j), false)
-			}
-		}
+	for _, result := range results {
+		final = append(final, result.comments...)
+		splits += result.splits
+		failOpens += result.failOpens
+		anySucceeded = anySucceeded || result.succeeded
 	}
 	if ctx.Err() != nil {
 		return false
+	}
+	if anySucceeded {
+		a.args.CommentCollector.ReplaceSince(a.reusedCommentCount, final)
 	}
 	telemetry.SetAttr(span, "comments.after", len(final))
 	telemetry.SetAttr(span, "comments.filtered", len(candidates)-len(final))
@@ -170,9 +232,6 @@ func (a *Agent) executePRConsolidator(ctx context.Context) bool {
 		attribute.Int("fail_opens", failOpens))
 	fmt.Fprintf(stdout.Writer(), "[ocr] PR consolidator (chunks=%d, splits=%d, fail-opens=%d): %d -> %d comment(s)\n",
 		len(chunks), splits, failOpens, len(candidates), len(final))
-	if anySucceeded {
-		a.args.CommentCollector.ReplaceSince(a.reusedCommentCount, final)
-	}
 	return anySucceeded
 }
 
@@ -395,24 +454,39 @@ func resolveConsolidatedComments(final []consolidatorFinalComment, candidates []
 
 	out := make([]model.LlmComment, 0, len(final))
 	for _, fc := range final {
-		var source model.LlmComment
-		for _, id := range fc.SourceIDs {
-			if c, ok := byID[id]; ok {
-				source = c
-				break
-			}
+		if len(fc.SourceIDs) == 0 {
+			return nil, false
 		}
-		p := fc.Path
-		if _, exists := paths[p]; !exists {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				p = source.Path
-			}
-		}
-		// A rewritten path must never move a finding into a reused file or another chunk.
-		original := paths[consolidatorPath(p)]
 		content := strings.TrimSpace(fc.Content)
-		if original == "" || content == "" || (source.Path != "" && original != source.Path) {
+		if content == "" {
+			source, found := byID[fc.SourceIDs[0]]
+			if len(fc.SourceIDs) != 1 || !found || source.Path == "" {
+				return nil, false
+			}
+			if strings.TrimSpace(fc.Path) != "" && consolidatorPath(fc.Path) != consolidatorPath(source.Path) {
+				return nil, false
+			}
+			source.Stage = ""
+			if fc.StartLine > 0 {
+				source.StartLine = fc.StartLine
+				if source.EndLine > 0 && source.EndLine < source.StartLine {
+					source.EndLine = source.StartLine
+				}
+			}
+			if fc.EndLine > 0 {
+				source.EndLine = max(source.StartLine, fc.EndLine)
+			}
+			if fc.Category != "" {
+				source.Category = normalizeConsolidatorCategory(fc.Category)
+			}
+			if fc.Severity != "" {
+				source.Severity = normalizeConsolidatorSeverity(fc.Severity)
+			}
+			out = append(out, source)
+			continue
+		}
+		source, original := resolveRewrittenSource(fc, byID, paths)
+		if original == "" {
 			return nil, false
 		}
 		if fc.StartLine <= 0 {
@@ -436,6 +510,44 @@ func resolveConsolidatedComments(final []consolidatorFinalComment, candidates []
 		out = append(out, c)
 	}
 	return out, true
+}
+
+func resolveRewrittenSource(fc consolidatorFinalComment, byID map[string]model.LlmComment, paths map[string]string) (model.LlmComment, string) {
+	p := strings.TrimSpace(fc.Path)
+	if p == "" {
+		source := byID[fc.SourceIDs[0]]
+		for _, id := range fc.SourceIDs[1:] {
+			if other, ok := byID[id]; !ok || other.Path != source.Path {
+				return model.LlmComment{}, ""
+			}
+		}
+		return source, source.Path
+	}
+
+	// A rewritten path must never move a finding into a reused file or another chunk.
+	original := paths[fc.Path]
+	if original == "" {
+		original = paths[consolidatorPath(p)]
+	}
+	if original == "" {
+		return model.LlmComment{}, ""
+	}
+	// A cross-file repeat can cite other files, but only the target supplies line numbers.
+	known := false
+	for _, id := range fc.SourceIDs {
+		c, ok := byID[id]
+		if !ok {
+			continue
+		}
+		known = true
+		if c.Path == original {
+			return c, original
+		}
+	}
+	if known {
+		return model.LlmComment{}, ""
+	}
+	return model.LlmComment{}, original
 }
 
 type consolidatorPayload struct {

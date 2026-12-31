@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/llm"
@@ -78,6 +79,8 @@ func TestParseConsolidatorPayload(t *testing.T) {
 		t.Fatalf("nested payload = %+v, ok = %t", payload, ok)
 	}
 	for _, raw := range []string{"", "[]", "null", "{}", `{"dropped_summary":[]}`, `{"comments":null}`,
+		`{"final_comments":[""]}`, `{"final_comments":["   "]}`, `{"final_comments":[null]}`,
+		`{"final_comments":[1]}`, `{"final_comments":[true]}`, `{"final_comments":[["c-0"]]}`,
 		`{"final_comments":"null"}`, `{"final_comments":{}}`, `{"final_comments":[`, `{"parameters":` + nested + `}`} {
 		if _, ok := parseConsolidatorPayload(raw); ok {
 			t.Errorf("accepted invalid payload: %s", raw)
@@ -108,30 +111,92 @@ func TestParseConsolidatorResponse(t *testing.T) {
 	}
 }
 
+func TestConsolidatorKeepByID(t *testing.T) {
+	source := model.LlmComment{
+		Path: "./src/a.go", Content: "  original\n", StartLine: 7, EndLine: 0,
+		ExistingCode: "old", SuggestionCode: "new", Category: "Test", Severity: "High", Stage: "round1",
+	}
+	for _, item := range []string{`{"source_ids":["c-0"]}`, `"c-0"`, `" c-0 "`} {
+		client := &filterRequestCaptureClient{response: consolidatorReply(`{"final_comments":[` + item + `]}`)}
+		a := newConsolidatorAgent(t, client)
+		a.args.CommentCollector.Add(source)
+		want := source
+		want.Stage = ""
+		if !a.executePRConsolidator(t.Context()) || !slices.Equal(a.args.CommentCollector.Comments(), []model.LlmComment{want}) {
+			t.Fatalf("keep %s: got %+v, want %+v", item, a.args.CommentCollector.Comments(), want)
+		}
+	}
+	payload, ok := parseConsolidatorPayload(`{"final_comments":["c-0",{"source_ids":["c-1"],"path":"/src/a.go","content":" ","start_line":9,"end_line":8,"category":" BUG ","severity":" Low "}]}`)
+	if !ok {
+		t.Fatal("rejected mixed shorthand and object")
+	}
+	got, ok := resolveConsolidatedComments(payload.FinalComments, []model.LlmComment{source, source})
+	source.Stage = ""
+	edited := source
+	edited.StartLine, edited.EndLine, edited.Category, edited.Severity = 9, 9, "bug", "low"
+	if !ok || !slices.Equal(got, []model.LlmComment{source, edited}) {
+		t.Fatalf("metadata overrides = %+v, ok = %t", got, ok)
+	}
+	var startOnly consolidatorFinalComment
+	if err := startOnly.UnmarshalJSON([]byte(`  {"source_ids":["c-0"],"start_line":12}  `)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ end, wantEnd int }{{9, 12}, {0, 0}, {15, 15}} {
+		source.EndLine = tc.end
+		want := source
+		want.StartLine, want.EndLine = 12, tc.wantEnd
+		got, ok := resolveConsolidatedComments([]consolidatorFinalComment{startOnly}, []model.LlmComment{source})
+		if !ok || !slices.Equal(got, []model.LlmComment{want}) {
+			t.Errorf("start-only override with end %d: got %+v, want %+v", tc.end, got, want)
+		}
+	}
+}
+
 func TestResolveConsolidatedComments(t *testing.T) {
 	candidates := []model.LlmComment{
 		{Path: "a.go", ExistingCode: "old", SuggestionCode: "new", StartLine: 7, EndLine: 9},
 		{Path: "a.go", StartLine: 12},
-		{Path: "b.go"},
+		{Path: "b.go", StartLine: 21, EndLine: 25},
 	}
 	final := []consolidatorFinalComment{
 		{SourceIDs: []string{"c-0"}, Content: " issue ", Category: " Test ", Severity: "High"},
 		{SourceIDs: []string{"c-0", "c-1"}, Path: "/a.go", Content: "combined", StartLine: 11, EndLine: 10},
+		{SourceIDs: []string{"c-0", "c-1"}, Content: "implicit path"},
+		{SourceIDs: []string{"unknown"}, Path: "b.go", Content: "explicit path"},
+		{SourceIDs: []string{"c-0", "c-2"}, Path: "a.go", Content: "anchored on a"},
+		{SourceIDs: []string{"c-0", "c-2"}, Path: "b.go", Content: "anchored on b"},
+		{SourceIDs: []string{"unknown", "c-1", "c-0"}, Path: " /a.go ", Content: "first match"},
 	}
 	got, ok := resolveConsolidatedComments(final, candidates)
 	want := []model.LlmComment{
 		{Path: "a.go", Content: "issue", ExistingCode: "old", SuggestionCode: "new", StartLine: 7, EndLine: 9, Category: "test", Severity: "high"},
 		{Path: "a.go", Content: "combined", StartLine: 11, EndLine: 11, Category: "bug", Severity: "medium"},
+		{Path: "a.go", Content: "implicit path", StartLine: 7, EndLine: 9, Category: "bug", Severity: "medium"},
+		{Path: "b.go", Content: "explicit path", Category: "bug", Severity: "medium"},
+		{Path: "a.go", Content: "anchored on a", StartLine: 7, EndLine: 9, Category: "bug", Severity: "medium"},
+		{Path: "b.go", Content: "anchored on b", StartLine: 21, EndLine: 25, Category: "bug", Severity: "medium"},
+		{Path: "a.go", Content: "first match", StartLine: 12, EndLine: 12, Category: "bug", Severity: "medium"},
 	}
 	if !ok || !slices.Equal(got, want) {
 		t.Fatalf("resolved = %+v, ok = %t", got, ok)
 	}
 	for _, bad := range []consolidatorFinalComment{
 		{Path: "a.go", Content: " "},
-		{Path: "cached.go", Content: "outside chunk"},
+		{Path: "a.go", Content: "missing ids"},
+		{SourceIDs: []string{"unknown"}, Path: "a.go"},
+		{SourceIDs: []string{"c-0"}, Path: "b.go"},
+		{SourceIDs: []string{"c-0", "c-1"}, Content: " "},
+		{SourceIDs: []string{"c-0", "unknown"}, Content: "unknown source"},
+		{SourceIDs: []string{"unknown"}, Content: "no target"},
+		{SourceIDs: []string{"c-0", "c-2"}, Content: "cross-file merge"},
+		{SourceIDs: []string{"c-0", "c-2"}, Path: "a.go"},
+		{SourceIDs: []string{"unknown", "c-0"}, Path: "b.go", Content: "wrong subject"},
+		{SourceIDs: []string{"c-0", "c-1"}, Path: "b.go", Content: "wrong subject"},
+		{SourceIDs: []string{"c-0", "c-1"}, Path: "cached.go", Content: "outside chunk"},
+		{SourceIDs: []string{"c-0"}, Path: "cached.go", Content: "outside chunk"},
 		{Path: "b.go", SourceIDs: []string{"c-0"}, Content: "wrong subject"},
 	} {
-		if _, ok := resolveConsolidatedComments([]consolidatorFinalComment{bad}, candidates); ok {
+		if got, ok := resolveConsolidatedComments([]consolidatorFinalComment{final[0], bad}, candidates); ok || got != nil {
 			t.Fatalf("accepted %+v", bad)
 		}
 	}
@@ -169,7 +234,7 @@ func TestConsolidatorSplitRetry(t *testing.T) {
 	client := consolidatorClient(func(ctx context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
 		meta, ok := llm.RequestMetaFromContext(ctx)
 		if !ok || llm.SessionKeyFromContext(ctx) != llm.SessionTaskKey(a.session.SessionID, string(session.ReviewFilterTask), meta.FilePath) {
-			t.Fatalf("missing session identity: %+v", meta)
+			t.Errorf("missing session identity: %+v", meta)
 		}
 		keys = append(keys, meta.FilePath)
 		switch len(keys) {
@@ -178,12 +243,13 @@ func TestConsolidatorSplitRetry(t *testing.T) {
 		case 3:
 			prompt := req.Messages[1].ExtractText()
 			if strings.Count(prompt, "round2_same_file") != 7 || strings.Contains(prompt, "round1") {
-				t.Fatalf("retry lost first-round provenance: %s", prompt)
+				t.Errorf("retry lost first-round provenance: %s", prompt)
 			}
 		}
 		return consolidatorReply(`{"final_comments":[]}`), nil
 	})
 	a = newConsolidatorAgent(t, client)
+	a.args.MaxConcurrency = 1
 	for i := range 14 {
 		stage := "round2"
 		if i == 0 {
@@ -207,6 +273,7 @@ func TestConsolidatorThresholds(t *testing.T) {
 	for _, tc := range []struct{ size, calls int }{{6, 1}, {7, 3}, {12, 3}, {13, 4}} {
 		client := &filterRequestCaptureClient{err: context.DeadlineExceeded}
 		a := newConsolidatorAgent(t, client)
+		a.args.MaxConcurrency = 1
 		for i := range tc.size {
 			a.args.CommentCollector.Add(model.LlmComment{Path: fmt.Sprintf("%d.go", i), Content: "keep"})
 		}
@@ -241,6 +308,72 @@ func TestConsolidatorPromptBudget(t *testing.T) {
 	}
 }
 
+func TestConsolidatorConcurrentChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		concurrency int
+		limit       int
+		cancel      bool
+	}{
+		{"bounded", 2, 2, false},
+		{"default", 0, 8, false},
+		{"cancel with queued work", 2, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newConsolidatorAgent(t, nil)
+			a.args.MaxConcurrency = tc.concurrency
+			var want []model.LlmComment
+			for i := range tc.limit + 2 {
+				c := model.LlmComment{Path: fmt.Sprintf("%02d.go", i), Content: "keep"}
+				want = append(want, c)
+				for range targetConsolidatorChunkSize {
+					a.args.CommentCollector.Add(c)
+				}
+			}
+			before := a.args.CommentCollector.Comments()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				started := make(chan string, len(want))
+				first, others := make(chan struct{}), make(chan struct{})
+				a.args.LLMClient = consolidatorClient(func(ctx context.Context, _ llm.ChatRequest) (*llm.ChatResponse, error) {
+					meta, _ := llm.RequestMetaFromContext(ctx)
+					started <- meta.FilePath
+					if meta.FilePath == "__pr_consolidator_chunk_0__" {
+						<-first
+					} else {
+						<-others
+					}
+					return consolidatorReply(`{"final_comments":["c-0"]}`), nil
+				})
+				done := make(chan bool, 1)
+				go func() { done <- a.executePRConsolidator(ctx) }()
+				synctest.Wait()
+				if len(started) != tc.limit {
+					t.Errorf("concurrent calls = %d, want %d", len(started), tc.limit)
+				}
+				if tc.cancel {
+					cancel()
+				}
+				close(others)
+				synctest.Wait()
+				if len(done) != 0 || !slices.Equal(a.args.CommentCollector.Comments(), before) {
+					t.Error("returned or replaced comments before all workers finished")
+				}
+				close(first)
+				ok := <-done
+				if tc.cancel {
+					if ok || len(started) != tc.limit || !slices.Equal(a.args.CommentCollector.Comments(), before) {
+						t.Errorf("cancellation: ok = %t, calls = %d, comments = %d", ok, len(started), a.args.CommentCollector.Snapshot())
+					}
+				} else if got := a.args.CommentCollector.Comments(); !ok || !slices.Equal(got, want) {
+					t.Errorf("out-of-order completion: got %+v, want %+v", got, want)
+				}
+			})
+		})
+	}
+}
+
 func TestConsolidatorCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -250,6 +383,7 @@ func TestConsolidatorCancellation(t *testing.T) {
 		cancel()
 		return consolidatorReply(`{"final_comments":[]}`), nil
 	}))
+	a.args.MaxConcurrency = 1
 	for i := range 13 {
 		a.args.CommentCollector.Add(model.LlmComment{Path: fmt.Sprintf("%d.go", i), Content: "keep"})
 	}
@@ -272,13 +406,23 @@ func TestConsolidatorResumeCheckpoints(t *testing.T) {
 	resume := &session.ResumeState{SessionID: "parent", Items: map[string]session.ResumeItem{
 		fp(0): {Fingerprint: fp(0), FilePath: cached.Path, Comments: []model.LlmComment{cached}},
 	}}
-	filter := &filterRequestCaptureClient{response: consolidatorReply(`{"final_comments":[{"path":"a.go","content":"merged","category":"bug","severity":"high"}]}`)}
+	filter := &filterRequestCaptureClient{}
 	client := consolidatorClient(func(ctx context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
 		meta, ok := llm.RequestMetaFromContext(ctx)
 		if !ok {
 			return nil, fmt.Errorf("missing request identity")
 		}
 		if meta.TaskType == string(session.ReviewFilterTask) {
+			var items []struct{ ID, Path string }
+			if err := json.NewDecoder(strings.NewReader(req.Messages[0].ExtractText())).Decode(&items); err != nil {
+				return nil, err
+			}
+			for _, item := range items {
+				if item.Path == "a.go" {
+					filter.response = consolidatorReply(fmt.Sprintf(`{"final_comments":[{"source_ids":[%q],"path":"a.go","content":"merged","category":"bug","severity":"high"}]}`, item.ID))
+					break
+				}
+			}
 			return filter.CompletionsWithCtx(ctx, req)
 		}
 		switch meta.FilePath {
@@ -317,7 +461,7 @@ func TestConsolidatorResumeCheckpoints(t *testing.T) {
 		Template: template.Template{
 			MaxTokens: 100000, MaxToolRequestTimes: 2, MaxReviewRounds: 2,
 			MainTask:         template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "{{diffs}}"}}},
-			ReviewFilterTask: &template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "{{diff}}\n{{comments}}"}}},
+			ReviewFilterTask: &template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "{{comments}}\n{{diff}}"}}},
 		},
 	})
 	a.diffs = diffs

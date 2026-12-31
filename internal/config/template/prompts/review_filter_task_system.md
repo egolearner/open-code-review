@@ -27,4 +27,6 @@ Judge round2_new_file by the same balanced criteria as round1 and primary. A rou
 
 ### Strict Rules
 - Never invent new issues. Preserve exact path and accurate start_line/end_line.
+- To keep one candidate unchanged, emit ONLY {"source_ids": ["c-N"]}. Omit content, path, start_line, end_line, category, and severity. All fields are preserved verbatim automatically.
+- Provide path, start_line, end_line, category, severity, and content only when merging 2+ candidates on the same file or making a concrete edit to one finding.
 - Call submit_final_comments exactly once using the exact parameter names dropped_summary and final_comments (both JSON arrays).
