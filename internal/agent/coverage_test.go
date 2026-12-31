@@ -212,10 +212,10 @@ func TestFindDiff(t *testing.T) {
 	}
 }
 
-func TestExecuteReviewFilter_NoFilterTask(t *testing.T) {
+func TestExecutePRConsolidator_NoFilterTask(t *testing.T) {
 	tmpDir := t.TempDir()
 	sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
-	client := &fakeAgentClient{}
+	client := &filterRequestCaptureClient{}
 	a := New(Args{
 		LLMClient: client,
 		Model:     "test",
@@ -228,23 +228,24 @@ func TestExecuteReviewFilter_NoFilterTask(t *testing.T) {
 		},
 	})
 
-	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go"}}}, nil)
+	a.args.CommentCollector.Add(model.LlmComment{Path: "a.go", Content: "preserve"})
+	a.executePRConsolidator(context.Background())
 	if client.calls != 0 {
 		t.Errorf("no LLM calls expected when ReviewFilterTask is nil, got %d", client.calls)
 	}
 }
 
-func TestExecuteReviewFilter_NoComments(t *testing.T) {
+func TestExecutePRConsolidator_NoComments(t *testing.T) {
 	tmpDir := t.TempDir()
 	sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
-	client := &fakeAgentClient{}
+	client := &filterRequestCaptureClient{}
 	a := New(Args{
 		LLMClient: client,
 		Model:     "test",
 		Session:   sess,
 		Template: template.Template{
 			ReviewFilterTask: &template.LlmConversation{
-				Messages: []template.ChatMessage{{Role: "user", Content: "Filter {{comments}} for {{path}} in {{diff}}"}},
+				Messages: []template.ChatMessage{{Role: "user", Content: "Filter {{comments}} for {{header}} in {{diff}}"}},
 			},
 			MaxTokens:           10000,
 			MaxToolRequestTimes: 5,
@@ -252,7 +253,7 @@ func TestExecuteReviewFilter_NoComments(t *testing.T) {
 		},
 	})
 
-	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
+	a.executePRConsolidator(context.Background())
 	if client.calls != 0 {
 		t.Errorf("no LLM calls expected when no comments exist, got %d", client.calls)
 	}
@@ -260,6 +261,7 @@ func TestExecuteReviewFilter_NoComments(t *testing.T) {
 
 type filterRequestCaptureClient struct {
 	response *llm.ChatResponse
+	err      error
 	request  llm.ChatRequest
 	calls    int
 }
@@ -267,8 +269,8 @@ type filterRequestCaptureClient struct {
 func (c *filterRequestCaptureClient) CompletionsWithCtx(_ context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
 	c.request = req
 	c.calls++
-	if c.response != nil {
-		return c.response, nil
+	if c.response != nil || c.err != nil {
+		return c.response, c.err
 	}
 	content := "I approve all comments."
 	return &llm.ChatResponse{
@@ -307,16 +309,17 @@ func TestGroupPlanAndFilterPreserveDiffLiterals(test *testing.T) {
 	if got, want := client.request.Messages[0].ExtractText(), diffs+"\ncontext"; got != want {
 		test.Errorf("plan message = %q, want %q", got, want)
 	}
-	approved := "[]"
+	approved := `{"final_comments":[]}`
 	client.response = &llm.ChatResponse{Choices: []llm.Choice{{Message: llm.ResponseMessage{Content: &approved}}}}
-	reviewer.executeGroupReviewFilter(context.Background(), group, nil)
-	want := diffs + "\n" + buildGroupFilterCommentsJSON([]model.LlmComment{comment})
+	reviewer.diffs = group.Diffs
+	reviewer.executePRConsolidator(context.Background())
+	want := diffs + "\n" + consolidatorCommentsJSON([]model.LlmComment{comment}, nil)
 	if got := client.request.Messages[0].ExtractText(); got != want {
 		test.Errorf("filter message = %q, want %q", got, want)
 	}
 }
 
-func TestExecuteReviewFilter_OmitsToolChoiceAndFailsOpenWithoutToolCall(t *testing.T) {
+func TestExecutePRConsolidator_OmitsToolChoiceAndFailsOpenWithoutToolCall(t *testing.T) {
 	sess := session.New(t.TempDir(), "main", "test", session.SessionOptions{ReviewMode: "diff"})
 	client := &filterRequestCaptureClient{}
 	collector := tool.NewCommentCollector()
@@ -337,7 +340,7 @@ func TestExecuteReviewFilter_OmitsToolChoiceAndFailsOpenWithoutToolCall(t *testi
 		},
 	})
 
-	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
+	a.executePRConsolidator(context.Background())
 
 	if client.calls != 1 {
 		t.Fatalf("LLM calls = %d, want 1", client.calls)
@@ -345,15 +348,15 @@ func TestExecuteReviewFilter_OmitsToolChoiceAndFailsOpenWithoutToolCall(t *testi
 	if client.request.ToolChoice != "" {
 		t.Errorf("ToolChoice = %q, want provider default", client.request.ToolChoice)
 	}
-	if len(client.request.Tools) != len(filterTools) {
-		t.Errorf("tools = %d, want %d", len(client.request.Tools), len(filterTools))
+	if len(client.request.Tools) != 1 || client.request.Tools[0].Function.Name != prConsolidatorToolName {
+		t.Errorf("unexpected tools: %v", client.request.Tools)
 	}
 	if got := len(collector.CommentsForPath("a.go")); got != 1 {
 		t.Errorf("comments = %d, want 1 after text-only response", got)
 	}
 }
 
-func TestExecuteReviewFilter_RemovesComments(t *testing.T) {
+func TestExecutePRConsolidator_RemovesComments(t *testing.T) {
 	tmpDir := t.TempDir()
 	sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
 
@@ -365,8 +368,8 @@ func TestExecuteReviewFilter_RemovesComments(t *testing.T) {
 						ID:   "call_1",
 						Type: "function",
 						Function: llm.FunctionCall{
-							Name:      "report_incorrect_comments",
-							Arguments: `{"comment_ids":["c-1"]}`,
+							Name:      prConsolidatorToolName,
+							Arguments: `{"dropped_summary":["c-1: duplicate"],"final_comments":[{"source_ids":["c-0"],"content":"keep this"},{"source_ids":["c-2"],"content":"also keep"}]}`,
 						},
 					}},
 				},
@@ -387,7 +390,7 @@ func TestExecuteReviewFilter_RemovesComments(t *testing.T) {
 		CommentCollector: collector,
 		Template: template.Template{
 			ReviewFilterTask: &template.LlmConversation{
-				Messages: []template.ChatMessage{{Role: "user", Content: "Filter: {{comments}} path={{path}} diff={{diff}}"}},
+				Messages: []template.ChatMessage{{Role: "user", Content: "Filter: {{comments}} {{header}} diff={{diff}}"}},
 			},
 			MaxTokens:           10000,
 			MaxToolRequestTimes: 5,
@@ -395,7 +398,7 @@ func TestExecuteReviewFilter_RemovesComments(t *testing.T) {
 		},
 	})
 
-	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+code"}}}, nil)
+	a.executePRConsolidator(context.Background())
 
 	comments := collector.CommentsForPath("a.go")
 	if len(comments) != 2 {
@@ -408,13 +411,11 @@ func TestExecuteReviewFilter_RemovesComments(t *testing.T) {
 	}
 }
 
-func TestExecuteReviewFilter_LLMError(t *testing.T) {
+func TestExecutePRConsolidator_LLMError(t *testing.T) {
 	tmpDir := t.TempDir()
 	sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
 
-	client := &fakeAgentClient{
-		responses: nil,
-	}
+	client := &filterRequestCaptureClient{err: errors.New("request failed")}
 
 	collector := tool.NewCommentCollector()
 	collector.Add(model.LlmComment{Path: "a.go", Content: "comment"})
@@ -426,7 +427,7 @@ func TestExecuteReviewFilter_LLMError(t *testing.T) {
 		CommentCollector: collector,
 		Template: template.Template{
 			ReviewFilterTask: &template.LlmConversation{
-				Messages: []template.ChatMessage{{Role: "user", Content: "{{comments}} {{path}} {{diff}}"}},
+				Messages: []template.ChatMessage{{Role: "user", Content: "{{comments}} {{header}} {{diff}}"}},
 			},
 			MaxTokens:           10000,
 			MaxToolRequestTimes: 5,
@@ -434,7 +435,7 @@ func TestExecuteReviewFilter_LLMError(t *testing.T) {
 		},
 	})
 
-	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
+	a.executePRConsolidator(context.Background())
 
 	comments := collector.CommentsForPath("a.go")
 	if len(comments) != 1 {
@@ -442,11 +443,11 @@ func TestExecuteReviewFilter_LLMError(t *testing.T) {
 	}
 }
 
-func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
+func TestExecutePRConsolidator_SkipFilter(t *testing.T) {
 	t.Run("AC-1: SkipFilter disables the filter", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
-		client := &fakeAgentClient{}
+		client := &filterRequestCaptureClient{}
 		collector := tool.NewCommentCollector()
 		collector.Add(model.LlmComment{Path: "a.go", Content: "comment"})
 
@@ -466,7 +467,7 @@ func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
 			},
 		})
 
-		a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+code"}}}, nil)
+		a.executePRConsolidator(context.Background())
 
 		if client.calls != 0 {
 			t.Errorf("no LLM calls expected when SkipFilter is true, got %d", client.calls)
@@ -480,7 +481,7 @@ func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
 	t.Run("AC-2: All comments preserved when skipped", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
-		client := &fakeAgentClient{}
+		client := &filterRequestCaptureClient{}
 		collector := tool.NewCommentCollector()
 		collector.Add(model.LlmComment{Path: "a.go", Content: "comment 1"})
 		collector.Add(model.LlmComment{Path: "a.go", Content: "comment 2"})
@@ -502,7 +503,7 @@ func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
 			},
 		})
 
-		a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+code"}}}, nil)
+		a.executePRConsolidator(context.Background())
 
 		comments := collector.CommentsForPath("a.go")
 		if len(comments) != 3 {
@@ -522,8 +523,8 @@ func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
 							ID:   "call_1",
 							Type: "function",
 							Function: llm.FunctionCall{
-								Name:      "report_incorrect_comments",
-								Arguments: `{"comment_ids":["c-1"]}`,
+								Name:      prConsolidatorToolName,
+								Arguments: `{"final_comments":[{"source_ids":["c-0"],"content":"keep this"}]}`,
 							},
 						}},
 					},
@@ -543,7 +544,7 @@ func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
 			CommentCollector: collector,
 			Template: template.Template{
 				ReviewFilterTask: &template.LlmConversation{
-					Messages: []template.ChatMessage{{Role: "user", Content: "Filter: {{comments}} path={{path}} diff={{diff}}"}},
+					Messages: []template.ChatMessage{{Role: "user", Content: "Filter: {{comments}} {{header}} diff={{diff}}"}},
 				},
 				MaxTokens:           10000,
 				MaxToolRequestTimes: 5,
@@ -551,7 +552,7 @@ func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
 			},
 		})
 
-		a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+code"}}}, nil)
+		a.executePRConsolidator(context.Background())
 
 		if client.calls == 0 {
 			t.Error("LLM client should have been called when SkipFilter is false (default)")
@@ -563,12 +564,10 @@ func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
 	})
 
 	t.Run("AC-4: SkipFilter is reached when ReviewFilterTask is non-nil", func(t *testing.T) {
-		// After the nil-template guard, SkipFilter is the next early-return.
-		// With a non-nil ReviewFilterTask + zero comments, the function would
-		// normally fall through to the LLM call; SkipFilter must short-circuit it.
+		// A configured filter with candidates would normally call the model.
 		tmpDir := t.TempDir()
 		sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
-		client := &fakeAgentClient{}
+		client := &filterRequestCaptureClient{}
 		collector := tool.NewCommentCollector()
 		collector.Add(model.LlmComment{Path: "a.go", Content: "comment"})
 
@@ -588,7 +587,7 @@ func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
 			},
 		})
 
-		a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
+		a.executePRConsolidator(context.Background())
 
 		if client.calls != 0 {
 			t.Errorf("no LLM calls expected when SkipFilter is true, got %d", client.calls)
@@ -599,9 +598,10 @@ func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
 	})
 
 	t.Run("AC-5: Skip takes priority over no comments", func(t *testing.T) {
+		recorder := setupRecordingTelemetry(t)
 		tmpDir := t.TempDir()
 		sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
-		client := &fakeAgentClient{}
+		client := &filterRequestCaptureClient{}
 
 		a := New(Args{
 			LLMClient:  client,
@@ -618,11 +618,21 @@ func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
 			},
 		})
 
-		a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
+		a.executePRConsolidator(context.Background())
 
 		if client.calls != 0 {
 			t.Errorf("no LLM calls expected when SkipFilter is true, got %d", client.calls)
 		}
+		for _, span := range recorder.Ended() {
+			if span.Name() == "review_filter.execute" {
+				for _, attr := range span.Attributes() {
+					if attr.Key == "skipped" && attr.Value.AsBool() {
+						return
+					}
+				}
+			}
+		}
+		t.Fatal("missing skipped attribute")
 	})
 }
 
@@ -959,51 +969,13 @@ func TestExecuteSubtask_ContextCancelled(t *testing.T) {
 	}
 }
 
-func TestExecuteReviewFilter_WithTimeout(t *testing.T) {
-	tmpDir := t.TempDir()
-	sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
-
-	client := &fakeAgentClient{
-		responses: []*llm.ChatResponse{{
-			Choices: []llm.Choice{{
-				Message: llm.ResponseMessage{
-					ToolCalls: []llm.ToolCall{{
-						ID:   "call_1",
-						Type: "function",
-						Function: llm.FunctionCall{
-							Name:      "approve_all_comments",
-							Arguments: `{}`,
-						},
-					}},
-				},
-			}},
-			Usage: &llm.UsageInfo{PromptTokens: 5, CompletionTokens: 2},
-		}},
-	}
-
-	collector := tool.NewCommentCollector()
-	collector.Add(model.LlmComment{Path: "a.go", Content: "comment"})
-
-	a := New(Args{
-		LLMClient:        client,
-		Model:            "test",
-		Session:          sess,
-		CommentCollector: collector,
-		Template: template.Template{
-			ReviewFilterTask: &template.LlmConversation{
-				Messages: []template.ChatMessage{{Role: "user", Content: "{{comments}} {{path}} {{diff}}"}},
-			},
-			MaxTokens:           10000,
-			MaxToolRequestTimes: 5,
-			MainTask:            template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "t"}}},
-		},
-	})
-
-	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
-
-	comments := collector.CommentsForPath("a.go")
-	if len(comments) != 1 {
-		t.Errorf("expected 1 comment unchanged, got %d", len(comments))
+func TestExecutePRConsolidator_WithTimeout(t *testing.T) {
+	client := &filterRequestCaptureClient{err: context.DeadlineExceeded}
+	a := newConsolidatorAgent(t, client)
+	a.args.CommentCollector.Add(model.LlmComment{Path: "a.go", Content: "comment"})
+	a.executePRConsolidator(context.Background())
+	if client.calls != 1 || a.args.CommentCollector.Snapshot() != 1 {
+		t.Fatalf("calls = %d, comments = %v", client.calls, a.args.CommentCollector.Comments())
 	}
 }
 

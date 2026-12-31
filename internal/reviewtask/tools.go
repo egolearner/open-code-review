@@ -151,12 +151,15 @@ func (r *Runner) executeToolCall(ctx context.Context, taskKey string, call llm.T
 			return r.toolFailureResult(taskKey, toolName, errMsg)
 		}
 
+		stage := ReviewStageFromContext(ctx)
+		if stage == "" {
+			stage = "primary"
+		}
 		// Batched comments share the turn's thinking.
-		if thinking != "" {
-			for i := range comments {
-				if comments[i].Thinking == "" {
-					comments[i].Thinking = thinking
-				}
+		for i := range comments {
+			comments[i].Stage = stage
+			if comments[i].Thinking == "" {
+				comments[i].Thinking = thinking
 			}
 		}
 

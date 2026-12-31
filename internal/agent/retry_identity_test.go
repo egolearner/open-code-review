@@ -117,14 +117,13 @@ func TestExecuteGroupPlanPhase_Identity(t *testing.T) {
 	}
 }
 
-// TestExecuteReviewFilter_Identity is the review-filter counterpart. The filter
-// only runs when comments exist for the file, so one is seeded first.
-func TestExecuteReviewFilter_Identity(t *testing.T) {
+// The filter only runs when new comments exist, so one is seeded first.
+func TestExecutePRConsolidator_Identity(t *testing.T) {
 	sess := session.New(t.TempDir(), "main", "test", session.SessionOptions{ReviewMode: "diff"})
 	collector := tool.NewCommentCollector()
 	collector.Add(model.LlmComment{Path: "a.go", Content: "keep this"})
 
-	client := &metaCaptureClient{reply: `[]`}
+	client := &metaCaptureClient{reply: `{"final_comments":[]}`}
 	a := New(Args{
 		LLMClient:        client,
 		Provider:         "openai",
@@ -133,7 +132,7 @@ func TestExecuteReviewFilter_Identity(t *testing.T) {
 		CommentCollector: collector,
 		Template: template.Template{
 			ReviewFilterTask: &template.LlmConversation{
-				Messages: []template.ChatMessage{{Role: "user", Content: "filter {{comments}} {{path}} {{diff}}"}},
+				Messages: []template.ChatMessage{{Role: "user", Content: "filter {{comments}} {{header}} {{diff}}"}},
 			},
 			MaxTokens:           10000,
 			MaxToolRequestTimes: 5,
@@ -141,7 +140,7 @@ func TestExecuteReviewFilter_Identity(t *testing.T) {
 		},
 	})
 
-	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
+	a.executePRConsolidator(context.Background())
 
 	meta, ok := client.only(t)
 	if !ok {
@@ -150,7 +149,7 @@ func TestExecuteReviewFilter_Identity(t *testing.T) {
 	want := llm.RequestMeta{
 		Provider:  "openai",
 		Model:     "test",
-		FilePath:  "a.go",
+		FilePath:  "__pr_consolidator__",
 		TaskType:  string(session.ReviewFilterTask),
 		RequestNo: 1,
 	}
@@ -158,7 +157,7 @@ func TestExecuteReviewFilter_Identity(t *testing.T) {
 		t.Errorf("meta = %+v, want %+v", meta, want)
 	}
 
-	recs := sess.GetOrCreateFileSession("a.go").TaskRecords[session.ReviewFilterTask]
+	recs := sess.GetOrCreateFileSession(meta.FilePath).TaskRecords[session.ReviewFilterTask]
 	if len(recs) != 1 {
 		t.Fatalf("session holds %d review filter records, want 1", len(recs))
 	}

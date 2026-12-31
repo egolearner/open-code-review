@@ -5,6 +5,7 @@ package reviewtask
 
 import (
 	"context"
+
 	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/llmloop"
@@ -12,6 +13,17 @@ import (
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
+
+type reviewStageKey struct{}
+
+func WithReviewStage(ctx context.Context, stage string) context.Context {
+	return context.WithValue(ctx, reviewStageKey{}, stage)
+}
+
+func ReviewStageFromContext(ctx context.Context) string {
+	stage, _ := ctx.Value(reviewStageKey{}).(string)
+	return stage
+}
 
 type Deps struct {
 	LLMClient         llm.LLMClient

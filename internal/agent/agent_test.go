@@ -117,12 +117,9 @@ func codeCommentResponse(path string) *llm.ChatResponse {
 	}
 }
 
-// TestBuildGroupFilterCommentsJSON covers the group-level serialization: the
-// filter sees one flat, globally indexed list spanning every file in the group,
-// so each entry must carry its own path — that is what lets the model tell which
-// diff a candidate comment belongs to, and what parseFilterToolCalls' c-N indices
-// are resolved against.
-func TestBuildGroupFilterCommentsJSON(t *testing.T) {
+// The consolidator sees a single list across files. Each candidate needs
+// its own path and a stable ID for resolving merged findings.
+func TestConsolidatorCommentsJSON(t *testing.T) {
 	tests := []struct {
 		name     string
 		comments []model.LlmComment
@@ -153,7 +150,7 @@ func TestBuildGroupFilterCommentsJSON(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := buildGroupFilterCommentsJSON(tt.comments)
+			got := consolidatorCommentsJSON(tt.comments, primaryCommentPaths(tt.comments))
 
 			var items []struct {
 				ID           string `json:"id"`
@@ -181,168 +178,6 @@ func TestBuildGroupFilterCommentsJSON(t *testing.T) {
 				}
 				if item.ExistingCode != tt.comments[i].ExistingCode {
 					t.Errorf("items[%d].ExistingCode = %q, want %q", i, item.ExistingCode, tt.comments[i].ExistingCode)
-				}
-			}
-		})
-	}
-}
-
-func TestParseFilterResponse(t *testing.T) {
-	tests := []struct {
-		name    string
-		raw     string
-		total   int
-		wantSet map[int]struct{}
-	}{
-		{
-			name:    "valid JSON array",
-			raw:     `["c-0","c-2","c-4"]`,
-			total:   5,
-			wantSet: map[int]struct{}{0: {}, 2: {}, 4: {}},
-		},
-		{
-			name:    "markdown fenced JSON",
-			raw:     "```json\n[\"c-1\"]\n```",
-			total:   3,
-			wantSet: map[int]struct{}{1: {}},
-		},
-		{
-			name:    "out-of-range indices ignored",
-			raw:     `["c-0","c-10","c-99"]`,
-			total:   5,
-			wantSet: map[int]struct{}{0: {}},
-		},
-		{
-			name:    "negative index ignored",
-			raw:     `["c--1","c-0"]`,
-			total:   2,
-			wantSet: map[int]struct{}{0: {}},
-		},
-		{
-			name:    "invalid ID format ignored",
-			raw:     `["x-0","c-abc","c-1"]`,
-			total:   3,
-			wantSet: map[int]struct{}{1: {}},
-		},
-		{
-			name:    "invalid JSON returns nil",
-			raw:     `not json`,
-			total:   5,
-			wantSet: nil,
-		},
-		{
-			name:    "empty array",
-			raw:     `[]`,
-			total:   5,
-			wantSet: map[int]struct{}{},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := parseFilterResponse(tt.raw, tt.total)
-			if tt.wantSet == nil {
-				if got != nil {
-					t.Errorf("expected nil, got %v", got)
-				}
-				return
-			}
-			if len(got) != len(tt.wantSet) {
-				t.Fatalf("len = %d, want %d; got %v", len(got), len(tt.wantSet), got)
-			}
-			for idx := range tt.wantSet {
-				if _, ok := got[idx]; !ok {
-					t.Errorf("missing index %d in result", idx)
-				}
-			}
-		})
-	}
-}
-
-func TestParseFilterToolCalls(t *testing.T) {
-	tests := []struct {
-		name    string
-		calls   []llm.ToolCall
-		total   int
-		wantSet map[int]struct{}
-	}{
-		{
-			name:    "no tool calls",
-			calls:   nil,
-			total:   5,
-			wantSet: nil,
-		},
-		{
-			name: "report_incorrect_comments with IDs",
-			calls: []llm.ToolCall{{
-				Function: llm.FunctionCall{
-					Name:      "report_incorrect_comments",
-					Arguments: `{"comment_ids": ["c-0", "c-2"]}`,
-				},
-			}},
-			total:   5,
-			wantSet: map[int]struct{}{0: {}, 2: {}},
-		},
-		{
-			name: "approve_all_comments returns empty map",
-			calls: []llm.ToolCall{{
-				Function: llm.FunctionCall{
-					Name:      "approve_all_comments",
-					Arguments: `{}`,
-				},
-			}},
-			total:   5,
-			wantSet: map[int]struct{}{},
-		},
-		{
-			name: "ignores non-matching tool names",
-			calls: []llm.ToolCall{{
-				Function: llm.FunctionCall{
-					Name:      "other_tool",
-					Arguments: `{"comment_ids": ["c-0"]}`,
-				},
-			}},
-			total:   5,
-			wantSet: nil,
-		},
-		{
-			name: "out-of-range indices ignored",
-			calls: []llm.ToolCall{{
-				Function: llm.FunctionCall{
-					Name:      "report_incorrect_comments",
-					Arguments: `{"comment_ids": ["c-0", "c-10"]}`,
-				},
-			}},
-			total:   5,
-			wantSet: map[int]struct{}{0: {}},
-		},
-		{
-			name: "invalid JSON arguments falls through",
-			calls: []llm.ToolCall{{
-				Function: llm.FunctionCall{
-					Name:      "report_incorrect_comments",
-					Arguments: `not json`,
-				},
-			}},
-			total:   5,
-			wantSet: nil,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := parseFilterToolCalls(tt.calls, tt.total)
-			if tt.wantSet == nil {
-				if got != nil {
-					t.Errorf("expected nil, got %v", got)
-				}
-				return
-			}
-			if len(got) != len(tt.wantSet) {
-				t.Fatalf("len = %d, want %d; got %v", len(got), len(tt.wantSet), got)
-			}
-			for idx := range tt.wantSet {
-				if _, ok := got[idx]; !ok {
-					t.Errorf("missing index %d in result", idx)
 				}
 			}
 		})
@@ -807,6 +642,9 @@ func TestApplyResumeReusesCompletedItemsAcrossModels(t *testing.T) {
 	toDispatch := a.applyResume(diffs)
 	if len(toDispatch) != 1 || toDispatch[0].NewPath != "b.go" {
 		t.Fatalf("toDispatch = %+v, want only b.go", toDispatch)
+	}
+	if a.reusedCommentCount != 1 {
+		t.Fatalf("reusedCommentCount = %d, want 1", a.reusedCommentCount)
 	}
 	comments := collector.Comments()
 	if len(comments) != 1 || comments[0].Content != "cached comment" {

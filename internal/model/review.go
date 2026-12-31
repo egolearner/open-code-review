@@ -12,6 +12,7 @@ type LlmComment struct {
 	StartLine      int    `json:"start_line"`
 	EndLine        int    `json:"end_line"`
 	Thinking       string `json:"thinking,omitempty"`
+	Stage          string `json:"-"`
 	// Category classifies the finding. One of:
 	// bug, security, performance, maintainability, test, style, documentation, other.
 	Category string `json:"category,omitempty"`

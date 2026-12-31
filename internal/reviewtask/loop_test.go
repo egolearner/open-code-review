@@ -696,6 +696,9 @@ func TestExecuteToolCall_CodeCommentUsesPerItemPath(t *testing.T) {
 	if comments[0].Path != "item-level.go" {
 		t.Errorf("comment path: got %q, want %q", comments[0].Path, "item-level.go")
 	}
+	if comments[0].Stage != "primary" {
+		t.Errorf("comment stage = %q, want primary", comments[0].Stage)
+	}
 }
 
 func TestExecuteToolCall_CodeCommentWithNoUsableEntryIsReported(t *testing.T) {
